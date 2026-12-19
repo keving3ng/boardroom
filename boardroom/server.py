@@ -1,14 +1,18 @@
-"""HTTP service for Boardroom: health routes, decision log and OKRs. Standard library only."""
+"""HTTP service for Boardroom: health routes, decision log, OKRs and Workbench sync. Standard library only."""
+
+from __future__ import annotations
 
 import json
 import os
 import re
 import sqlite3
+import sys
 import threading
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from boardroom import store, tokens
+from boardroom import store, sync, tokens, workbench
 
 DATABASE_ENV = store.DATABASE_ENV
 PORT_ENV = "BOARDROOM_PORT"
@@ -16,6 +20,7 @@ DEFAULT_PORT = 8000
 MAX_BODY = 64 * 1024
 OK = 200
 CREATED = 201
+ACCEPTED = 202
 BAD_REQUEST = 400
 UNAUTHORIZED = 401
 FORBIDDEN = 403
@@ -23,6 +28,10 @@ NOT_FOUND = 404
 TOO_LARGE = 413
 UNAVAILABLE = 503
 OKR_VALUES_PATH = re.compile(r"^/okrs/(\d+)/values$")
+WORKBENCH_PATH = re.compile(r"^/workbench/([a-z_]+)$")
+ASK_RESOLVE_PATH = re.compile(r"^/asks/([A-Za-z0-9_.:-]{1,128})/resolve$")
+DEFAULT_LIST_LIMIT = 100
+MAX_LIST_LIMIT = 1000
 
 
 class BadRequest(Exception):
@@ -32,8 +41,8 @@ class BadRequest(Exception):
         self.error = error
 
 
-def make_handler(connection: sqlite3.Connection) -> type[BaseHTTPRequestHandler]:
-    lock = threading.Lock()
+def make_handler(connection: sqlite3.Connection, lock: threading.Lock | None = None) -> type[BaseHTTPRequestHandler]:
+    lock = lock or threading.Lock()
 
     def locked(action: Callable[..., Any], *args: Any) -> Any:
         with lock:
@@ -41,8 +50,9 @@ def make_handler(connection: sqlite3.Connection) -> type[BaseHTTPRequestHandler]
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
-            path = self.path.split("?", 1)[0]
+            path, _, query = self.path.partition("?")
             values = OKR_VALUES_PATH.match(path)
+            synced = WORKBENCH_PATH.match(path)
             if path == "/healthz":
                 self.send_json(OK, {"status": "ok"})
             elif path == "/readyz":
@@ -57,12 +67,19 @@ def make_handler(connection: sqlite3.Connection) -> type[BaseHTTPRequestHandler]
             elif values:
                 okr_id = int(values.group(1))
                 self.respond(OK, lambda: self.read(lambda: {"values": locked(store.list_okr_values, okr_id)}))
+            elif path == "/sync/status":
+                self.respond(OK, lambda: self.read(lambda: locked(sync.sync_status)))
+            elif synced and synced.group(1) in workbench.RESOURCES:
+                resource = synced.group(1)
+                limit = list_limit(query)
+                self.respond(OK, lambda: self.read(lambda: {resource: locked(sync.list_records, resource, limit)}))
             else:
                 self.send_json(NOT_FOUND, {"error": "not_found"})
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
             values = OKR_VALUES_PATH.match(path)
+            ask = ASK_RESOLVE_PATH.match(path)
             if path == "/decisions":
                 self.respond(CREATED, lambda: self.write(store.create_decision))
             elif path == "/okrs":
@@ -70,6 +87,12 @@ def make_handler(connection: sqlite3.Connection) -> type[BaseHTTPRequestHandler]
             elif values:
                 okr_id = int(values.group(1))
                 self.respond(OK, lambda: self.write(lambda db, body, who: store.record_okr_value(db, okr_id, body, who)))
+            elif ask:
+                ask_id = ask.group(1)
+                self.respond(
+                    ACCEPTED,
+                    lambda: self.write(lambda db, body, who: sync.resolve_ask(db, ask_id, body, who), tokens.APPROVE),
+                )
             else:
                 self.send_json(NOT_FOUND, {"error": "not_found"})
 
@@ -89,8 +112,8 @@ def make_handler(connection: sqlite3.Connection) -> type[BaseHTTPRequestHandler]
             self.authorize(None)
             return action()
 
-        def write(self, action: Callable[[sqlite3.Connection, Any, str], Any]) -> Any:
-            caller = self.authorize(tokens.WRITE)
+        def write(self, action: Callable[[sqlite3.Connection, Any, str], Any], capability: str = tokens.WRITE) -> Any:
+            caller = self.authorize(capability)
             return locked(action, self.read_json(), caller["participant"])
 
         def respond(self, status: int, action: Callable[[], Any]) -> None:
@@ -134,18 +157,52 @@ def make_handler(connection: sqlite3.Connection) -> type[BaseHTTPRequestHandler]
     return Handler
 
 
-def build_server(database: str, port: int) -> ThreadingHTTPServer:
+def list_limit(query: str) -> int:
+    raw = urllib.parse.parse_qs(query).get("limit", [str(DEFAULT_LIST_LIMIT)])[-1]
+    try:
+        return max(1, min(int(raw), MAX_LIST_LIMIT))
+    except ValueError:
+        return DEFAULT_LIST_LIMIT
+
+
+class BoardroomServer(ThreadingHTTPServer):
+    connection: sqlite3.Connection
+    sync_scheduler: sync.SyncScheduler | None = None
+
+    def server_close(self) -> None:
+        if self.sync_scheduler is not None:
+            self.sync_scheduler.stop(timeout=5)
+        super().server_close()
+
+
+def report_sync_error(error: Exception) -> None:
+    print(f"workbench sync failed: {type(error).__name__}: {error}", file=sys.stderr)
+
+
+def build_server(database: str, port: int, environ: dict[str, str] | None = None) -> BoardroomServer:
+    environ = {} if environ is None else environ
     store.ensure_parent(database)
     connection = store.open_store(database)
-    server = ThreadingHTTPServer(("0.0.0.0", port), make_handler(connection))
-    server.connection = connection  # type: ignore[attr-defined]
+    sync.ensure_sync_schema(connection)
+    lock = threading.Lock()
+    scheduler = None
+    client = workbench.client_from_environment(environ)
+    if client is not None:
+        interval = float(environ.get(sync.INTERVAL_ENV, sync.DEFAULT_INTERVAL))
+        scheduler = sync.SyncScheduler(connection, client, interval, lock, report_sync_error)
+    server = BoardroomServer(("0.0.0.0", port), make_handler(connection, lock))
+    server.connection = connection
+    server.sync_scheduler = scheduler
     return server
 
 
 def main() -> None:
     database = os.environ[DATABASE_ENV]
     port = int(os.environ.get(PORT_ENV, DEFAULT_PORT))
-    build_server(database, port).serve_forever()
+    server = build_server(database, port, dict(os.environ))
+    if server.sync_scheduler is not None:
+        server.sync_scheduler.start()
+    server.serve_forever()
 
 
 if __name__ == "__main__":

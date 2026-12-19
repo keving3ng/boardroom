@@ -1,0 +1,342 @@
+import json
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from boardroom import tokens
+from boardroom.server import build_server
+from boardroom.store import open_store
+from boardroom.sync import (
+    cursor_for,
+    ensure_sync_schema,
+    flush_outbox,
+    pull_resource,
+    queue_ask_resolved,
+    record,
+    sync_once,
+)
+from boardroom.workbench import RESOURCES, WorkbenchClient, WorkbenchError, client_from_environment
+
+TOKEN = "test-token-not-a-secret"
+
+
+class FakeWorkbench:
+    """A Workbench sync API in memory: keyset pages ordered by (updated_at, id)."""
+
+    def __init__(self) -> None:
+        self.records: dict[str, dict[str, dict[str, Any]]] = {resource: {} for resource in RESOURCES}
+        self.events: list[dict[str, Any]] = []
+        self.requests: list[tuple[str, str, str | None]] = []
+        self.fail_events = False
+        self.lock = threading.Lock()
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                fake.requests.append(("GET", self.path, self.headers.get("Authorization")))
+                parsed = urllib.parse.urlparse(self.path)
+                resource = parsed.path.rsplit("/", 1)[-1]
+                query = dict(urllib.parse.parse_qsl(parsed.query))
+                with fake.lock:
+                    rows = sorted(fake.records.get(resource, {}).values(), key=lambda r: (r.get("updated_at", ""), str(r["id"])))
+                if "updated_after" in query:
+                    cursor = (query["updated_after"], query.get("after_id", ""))
+                    rows = [r for r in rows if (r.get("updated_at", ""), str(r["id"])) > cursor or "updated_at" not in r]
+                self.reply(200, {"items": rows[: int(query["limit"])]})
+
+            def do_POST(self) -> None:
+                fake.requests.append(("POST", self.path, self.headers.get("Authorization")))
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if fake.fail_events:
+                    self.reply(503, {"error": "unavailable"})
+                    return
+                fake.events.append(body)
+                self.reply(202, {})
+
+            def reply(self, status: int, body: dict[str, Any]) -> None:
+                payload = json.dumps(body).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def put(self, resource: str, record_id: Any, updated_at: str, **fields: Any) -> None:
+        with self.lock:
+            self.records[resource][str(record_id)] = {"id": record_id, "updated_at": updated_at, **fields}
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class SyncTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.workbench = FakeWorkbench()
+        self.client = WorkbenchClient(self.workbench.url, TOKEN, timeout=5)
+        self.connection = open_store(":memory:")
+        ensure_sync_schema(self.connection)
+
+    def tearDown(self) -> None:
+        self.workbench.close()
+        self.connection.close()
+
+
+class PullTest(SyncTestCase):
+    def test_first_sync_stores_every_record_and_sets_the_cursor(self) -> None:
+        self.workbench.put("tasks", "T-1", "2026-12-18T10:00:00Z", title="first")
+        self.workbench.put("tasks", "T-2", "2026-12-18T11:00:00Z", title="second")
+
+        self.assertEqual(pull_resource(self.connection, self.client, "tasks"), 2)
+
+        self.assertEqual(record(self.connection, "tasks", "T-1")["title"], "first")
+        self.assertEqual(cursor_for(self.connection, "tasks"), ("2026-12-18T11:00:00Z", "T-2"))
+
+    def test_cursor_advances_and_only_changed_records_are_fetched(self) -> None:
+        self.workbench.put("tasks", "T-1", "2026-12-18T10:00:00Z", status="ready")
+        pull_resource(self.connection, self.client, "tasks")
+        self.workbench.put("tasks", "T-1", "2026-12-19T09:00:00Z", status="done")
+
+        self.assertEqual(pull_resource(self.connection, self.client, "tasks"), 1)
+
+        self.assertEqual(record(self.connection, "tasks", "T-1")["status"], "done")
+        self.assertEqual(cursor_for(self.connection, "tasks"), ("2026-12-19T09:00:00Z", "T-1"))
+        last_get = [path for method, path, _ in self.workbench.requests if method == "GET"][-1]
+        self.assertIn("updated_after=2026-12-18T10%3A00%3A00Z", last_get)
+        self.assertIn("after_id=T-1", last_get)
+
+    def test_nothing_new_leaves_the_cursor_where_it_was(self) -> None:
+        self.workbench.put("usage", 1, "2026-12-18T10:00:00Z", tokens=10)
+        pull_resource(self.connection, self.client, "usage")
+
+        self.assertEqual(pull_resource(self.connection, self.client, "usage"), 0)
+        self.assertEqual(cursor_for(self.connection, "usage"), ("2026-12-18T10:00:00Z", "1"))
+
+    def test_records_sharing_an_updated_at_across_pages_are_not_skipped(self) -> None:
+        for number in range(7):
+            self.workbench.put("mcp_calls", f"c{number}", "2026-12-18T10:00:00Z", tool="search")
+
+        self.assertEqual(pull_resource(self.connection, self.client, "mcp_calls", page_size=3), 7)
+
+        stored = self.connection.execute(
+            "SELECT COUNT(*) FROM workbench_records WHERE resource = 'mcp_calls'"
+        ).fetchone()[0]
+        self.assertEqual(stored, 7)
+
+    def test_bad_page_stores_nothing_and_keeps_the_cursor(self) -> None:
+        self.workbench.put("task_events", "e1", "2026-12-18T10:00:00Z")
+        pull_resource(self.connection, self.client, "task_events")
+        self.workbench.records["task_events"]["e2"] = {"id": "e2"}
+
+        with self.assertRaises(WorkbenchError):
+            pull_resource(self.connection, self.client, "task_events")
+        self.assertEqual(cursor_for(self.connection, "task_events"), ("2026-12-18T10:00:00Z", "e1"))
+        self.assertIsNone(record(self.connection, "task_events", "e2"))
+
+    def test_sync_once_pulls_every_resource_and_sends_the_token(self) -> None:
+        for resource in RESOURCES:
+            self.workbench.put(resource, "x", "2026-12-18T10:00:00Z")
+
+        result = sync_once(self.connection, self.client)
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["records"], {resource: 1 for resource in RESOURCES})
+        self.assertTrue(all(auth == f"Bearer {TOKEN}" for _, _, auth in self.workbench.requests))
+
+    def test_one_failing_resource_does_not_stop_the_others(self) -> None:
+        self.workbench.records["usage"]["u"] = {"id": "u"}
+        self.workbench.put("tasks", "T-1", "2026-12-18T10:00:00Z")
+
+        result = sync_once(self.connection, self.client)
+
+        self.assertEqual(result["status"], "error")
+        self.assertIsNotNone(record(self.connection, "tasks", "T-1"))
+        status = self.connection.execute("SELECT status FROM sync_runs ORDER BY id DESC").fetchone()[0]
+        self.assertEqual(status, "error")
+
+
+class AskResolvedTest(SyncTestCase):
+    def test_resolved_ask_is_posted_once(self) -> None:
+        queue_ask_resolved(self.connection, "ASK-1", "Ship it", "kevin")
+
+        self.assertEqual(flush_outbox(self.connection, self.client), 1)
+        self.assertEqual(flush_outbox(self.connection, self.client), 0)
+
+        self.assertEqual(len(self.workbench.events), 1)
+        event = self.workbench.events[0]
+        self.assertEqual((event["type"], event["ask_id"], event["resolution"]), ("ask_resolved", "ASK-1", "Ship it"))
+
+    def test_failed_post_is_retried_on_the_next_run(self) -> None:
+        queue_ask_resolved(self.connection, "ASK-2", "No")
+        self.workbench.fail_events = True
+
+        self.assertEqual(flush_outbox(self.connection, self.client), 0)
+        attempts, error = self.connection.execute("SELECT attempts, last_error FROM workbench_outbox").fetchone()
+        self.assertEqual(attempts, 1)
+        self.assertIn("503", error)
+        self.assertNotIn(TOKEN, error)
+
+        self.workbench.fail_events = False
+        self.assertEqual(flush_outbox(self.connection, self.client), 1)
+        self.assertEqual([event["ask_id"] for event in self.workbench.events], ["ASK-2"])
+
+
+class ScheduledSyncTest(unittest.TestCase):
+    """Acceptance: a changed Workbench task appears in Boardroom within one schedule interval."""
+
+    interval = 0.5
+
+    def setUp(self) -> None:
+        self.workbench = FakeWorkbench()
+        self.directory = tempfile.TemporaryDirectory()
+        token_file = Path(self.directory.name) / "token"
+        token_file.write_text(TOKEN + "\n", encoding="utf-8")
+        environ = {
+            "WORKBENCH_URL": self.workbench.url,
+            "WORKBENCH_TOKEN_FILE": str(token_file),
+            "BOARDROOM_SYNC_INTERVAL": str(self.interval),
+        }
+        self.server = build_server(":memory:", 0, environ)
+        self.port = self.server.server_address[1]
+        self.reader = tokens.mint(self.server.connection, "reader", [tokens.WRITE])["token"]
+        self.writer = tokens.mint(self.server.connection, "chief-of-staff", [tokens.WRITE])["token"]
+        self.approver = tokens.mint(self.server.connection, "bullpen", [tokens.WRITE, tokens.APPROVE])["token"]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.workbench.close()
+        self.directory.cleanup()
+
+    def task_in_boardroom(self, task_id: str) -> dict[str, Any] | None:
+        scheduler = self.server.sync_scheduler
+        with scheduler.lock:
+            return record(scheduler.connection, "tasks", task_id)
+
+    def wait_for(self, check: Any, limit: float) -> float:
+        started = time.monotonic()
+        while time.monotonic() - started < limit:
+            if check():
+                return time.monotonic() - started
+            time.sleep(0.01)
+        self.fail(f"condition not met within {limit}s")
+
+    def test_changed_task_appears_within_one_interval(self) -> None:
+        self.workbench.put("tasks", "T-9", "2026-12-18T10:00:00Z", status="ready")
+        self.server.sync_scheduler.start()
+        self.wait_for(lambda: self.task_in_boardroom("T-9") is not None, self.interval)
+
+        self.workbench.put("tasks", "T-9", "2026-12-19T06:00:00Z", status="done")
+        elapsed = self.wait_for(lambda: (self.task_in_boardroom("T-9") or {}).get("status") == "done", self.interval * 2)
+        self.assertLess(elapsed, self.interval + 0.2)
+
+        status = self.status()
+        self.assertEqual(status["cursors"]["tasks"]["updated_at"], "2026-12-19T06:00:00Z")
+        self.assertEqual(status["last_run"]["status"], "ok")
+        self.assertEqual(status["outbox_pending"], 0)
+
+    def test_synced_tasks_are_listed_newest_first(self) -> None:
+        self.workbench.put("tasks", "T-1", "2026-12-18T10:00:00Z", title="old")
+        self.workbench.put("tasks", "T-2", "2026-12-19T10:00:00Z", title="new")
+        self.server.sync_scheduler.start()
+        self.wait_for(lambda: self.task_in_boardroom("T-2") is not None, self.interval)
+
+        status, body = self.request("/workbench/tasks?limit=5", token=self.reader)
+        self.assertEqual(status, 200)
+        self.assertEqual([task["id"] for task in body["tasks"]], ["T-2", "T-1"])
+        self.assertEqual(self.request("/workbench/tasks", token=None)[0], 401)
+        self.assertEqual(self.request("/workbench/secrets", token=self.reader)[0], 404)
+
+    def test_resolving_an_ask_needs_approve_and_reaches_workbench_on_the_next_run(self) -> None:
+        body = json.dumps({"resolution": "Ship it"}).encode("utf-8")
+        self.assertEqual(self.request("/asks/ASK-7/resolve", body, self.writer), (403, {"error": "needs boardroom_approve"}))
+        self.assertEqual(self.request("/asks/ASK-7/resolve", b"{}", self.approver)[0], 400)
+
+        status, queued = self.request("/asks/ASK-7/resolve", body, self.approver)
+        self.assertEqual(status, 202)
+        self.assertEqual(queued["resolved_by"], "bullpen")
+
+        self.server.sync_scheduler.start()
+        self.wait_for(lambda: len(self.workbench.events) == 1, self.interval * 2)
+        event = self.workbench.events[0]
+        self.assertEqual((event["type"], event["ask_id"], event["resolved_by"]), ("ask_resolved", "ASK-7", "bullpen"))
+        self.wait_for(lambda: self.status()["outbox_pending"] == 0, self.interval)
+
+    def test_status_needs_a_boardroom_token(self) -> None:
+        self.assertEqual(self.request("/sync/status", token=None)[0], 401)
+        self.assertEqual(self.request("/sync/status", token=TOKEN)[0], 401)
+
+    def status(self) -> dict[str, Any]:
+        status, body = self.request("/sync/status", token=self.reader)
+        self.assertEqual(status, 200)
+        return body
+
+    def request(self, path: str, data: bytes | None = None, token: str | None = None) -> tuple[int, Any]:
+        headers = {"Content-Type": "application/json"}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        request = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=data, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            return error.code, json.loads(error.read())
+
+
+class LockTest(SyncTestCase):
+    def test_workbench_requests_run_without_holding_the_database_lock(self) -> None:
+        lock = threading.Lock()
+        held_during_fetch: list[bool] = []
+        client = self.client
+
+        class Probe:
+            def changed(self, *args: Any) -> list[dict[str, Any]]:
+                held_during_fetch.append(lock.locked())
+                return client.changed(*args)
+
+            def post_ask_resolved(self, payload: dict[str, Any]) -> None:
+                held_during_fetch.append(lock.locked())
+                client.post_ask_resolved(payload)
+
+        self.workbench.put("tasks", "T-1", "2026-12-18T10:00:00Z")
+        queue_ask_resolved(self.connection, "ASK-1", "Yes")
+
+        result = sync_once(self.connection, Probe(), lock)
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(held_during_fetch), len(RESOURCES) + 1)
+        self.assertFalse(any(held_during_fetch))
+
+
+class ConfigurationTest(unittest.TestCase):
+    def test_no_url_means_no_sync(self) -> None:
+        self.assertIsNone(client_from_environment({}))
+        server = build_server(":memory:", 0, {})
+        self.assertIsNone(server.sync_scheduler)
+        server.server_close()
+
+    def test_interval_must_be_positive(self) -> None:
+        with self.assertRaises(ValueError):
+            build_server(":memory:", 0, {"WORKBENCH_URL": "http://workbench.example", "BOARDROOM_SYNC_INTERVAL": "0"})
+
+    def test_client_repr_hides_the_token(self) -> None:
+        self.assertNotIn(TOKEN, repr(WorkbenchClient("http://workbench.example", TOKEN)))
+
+
+if __name__ == "__main__":
+    unittest.main()

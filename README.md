@@ -13,6 +13,11 @@ Every route except the health checks needs `Authorization: Bearer <token>` with 
 - `GET /decisions`, `POST /decisions` with `title`, `decision`, optional `rationale` and `decided_on` (YYYY-MM-DD, default today).
 - `GET /okrs`, `POST /okrs` with `objective`, `key_result`, `target`, `target_date`, optional `unit` and `baseline`.
 - `GET /okrs/{id}/values`, `POST /okrs/{id}/values` with `day` and `value`: one value per OKR per day; posting the same day again replaces it.
+- `GET /sync/status`: Workbench sync cursors, the last run and how many `ask_resolved` events wait to be sent.
+- `GET /workbench/{resource}?limit=N` for `tasks`, `usage`, `task_events`, `run_metrics`, `mcp_calls`: synced Workbench records, newest first (default 100, at most 1000).
+- `POST /asks/{ask_id}/resolve` with `resolution`: needs `boardroom_approve`. Queues an `ask_resolved` event that the next sync run posts to Workbench.
+
+Boardroom pulls changed records from Workbench on a schedule; Workbench never writes into Boardroom. See [docs/workbench-sync.md](docs/workbench-sync.md).
 
 ## Participants and tokens
 
