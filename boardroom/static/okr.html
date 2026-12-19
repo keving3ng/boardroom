@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Platform OKRs · Boardroom</title>
+<link rel="stylesheet" href="/okr/app.css">
+<script src="/okr/app.js" defer></script>
+</head>
+<body class="viz-root">
+<header class="top">
+  <div>
+    <h1>Platform OKRs</h1>
+    <p class="sub" id="updated">Daily values with history, from Boardroom's collectors.</p>
+  </div>
+  <button type="button" class="link" id="forget" hidden>Forget token</button>
+</header>
+<form id="login" class="login" hidden>
+  <label for="token">Boardroom token</label>
+  <p class="sub">Any live Boardroom token can read this page. It stays in this browser until you choose “Forget token”.</p>
+  <div class="row">
+    <input id="token" type="password" autocomplete="off" spellcheck="false" required>
+    <button type="submit">Show charts</button>
+  </div>
+  <p class="error" id="login-error" role="alert"></p>
+</form>
+<nav class="filters" id="filters" aria-label="Time range" hidden>
+  <button type="button" data-days="30">30 days</button>
+  <button type="button" data-days="90" aria-pressed="true">90 days</button>
+  <button type="button" data-days="365">1 year</button>
+  <button type="button" data-days="0">All</button>
+</nav>
+<main id="charts" aria-live="polite"></main>
+</body>
+</html>

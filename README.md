@@ -6,9 +6,10 @@ This repository is public. It must never contain secrets, tokens, internal hostn
 
 ## API
 
-Every route except the health checks needs `Authorization: Bearer <token>` with a token Boardroom minted itself. Tokens from any other issuer, including Workbench tokens, get 401. Reads need any live token; `POST` routes need the `boardroom_write` capability (403 otherwise). `boardroom_approve` is the capability for approvals. Each write records the participant that made it (`created_by` / `recorded_by`).
+Every route except the health checks and the `/okr` page shell needs `Authorization: Bearer <token>` with a token Boardroom minted itself. Tokens from any other issuer, including Workbench tokens, get 401. Reads need any live token; `POST` routes need the `boardroom_write` capability (403 otherwise). `boardroom_approve` is the capability for approvals. Each write records the participant that made it (`created_by` / `recorded_by`).
 
 - `GET /healthz`, `GET /readyz`: health checks, no token.
+- `GET /okr`: the OKR chart page (no token for the page itself; it asks for one and reads `GET /okr/data`, which needs a token). See [docs/okr-charts.md](docs/okr-charts.md).
 - `GET /whoami`: the participant and capabilities of the calling token.
 - `GET /decisions`, `POST /decisions` with `title`, `decision`, optional `rationale` and `decided_on` (YYYY-MM-DD, default today).
 - `GET /okrs`, `POST /okrs` with `objective`, `key_result`, `target`, `target_date`, optional `unit`, `baseline` and `metric` (a collector series whose daily values are copied into the OKR).

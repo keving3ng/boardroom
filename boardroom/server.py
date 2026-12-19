@@ -1,4 +1,4 @@
-"""HTTP service for Boardroom: health routes, decision log, OKRs, Workbench sync and OKR collectors. Standard library only."""
+"""HTTP service for Boardroom: health routes, decision log, OKRs and their chart page, Workbench sync and OKR collectors. Standard library only."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from boardroom import collectors, store, sync, tokens, workbench
+from boardroom import charts, collectors, store, sync, tokens, workbench
 
 DATABASE_ENV = store.DATABASE_ENV
 PORT_ENV = "BOARDROOM_PORT"
@@ -31,6 +31,10 @@ OKR_VALUES_PATH = re.compile(r"^/okrs/(\d+)/values$")
 WORKBENCH_PATH = re.compile(r"^/workbench/([a-z_]+)$")
 METRIC_PATH = re.compile(r"^/metrics/([a-z][a-z0-9_]{0,63})$")
 ASK_RESOLVE_PATH = re.compile(r"^/asks/([A-Za-z0-9_.:-]{1,128})/resolve$")
+PAGE_POLICY = (
+    "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; "
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+)
 DEFAULT_LIST_LIMIT = 100
 MAX_LIST_LIMIT = 1000
 
@@ -55,7 +59,14 @@ def make_handler(connection: sqlite3.Connection, lock: threading.Lock | None = N
             values = OKR_VALUES_PATH.match(path)
             synced = WORKBENCH_PATH.match(path)
             metric = METRIC_PATH.match(path)
-            if path == "/healthz":
+            page = charts.static_file(path)
+            if page is not None:
+                self.send_page(*page)
+            elif path == "/okr/":
+                self.send_redirect("/okr")
+            elif path == "/okr/data":
+                self.respond(OK, lambda: self.read(lambda: locked(charts.okr_charts)))
+            elif path == "/healthz":
                 self.send_json(OK, {"status": "ok"})
             elif path == "/readyz":
                 ready = locked(store.database_is_ready)
@@ -165,6 +176,24 @@ def make_handler(connection: sqlite3.Connection, lock: threading.Lock | None = N
                 self.send_header("WWW-Authenticate", 'Bearer realm="boardroom"')
             self.end_headers()
             self.wfile.write(payload)
+
+        def send_page(self, payload: bytes, content_type: str) -> None:
+            """The page shell holds no data; it asks for a token and reads /okr/data with it."""
+            self.send_response(OK)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Content-Security-Policy", PAGE_POLICY)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def send_redirect(self, location: str) -> None:
+            self.send_response(302)
+            self.send_header("Location", location)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def log_message(self, format: str, *args: object) -> None:
             return
