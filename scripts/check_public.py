@@ -10,6 +10,7 @@ SECRET_PATTERNS = [
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     re.compile(r"hvs\.[A-Za-z0-9_-]{20,}"),
+    re.compile(r"br_[A-Za-z0-9_-]{43}"),
 ]
 INTERNAL_PATTERNS = [
     re.compile(r"192\.168\.\d{1,3}\.\d{1,3}"),

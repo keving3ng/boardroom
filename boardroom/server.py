@@ -8,15 +8,17 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from boardroom import store
+from boardroom import store, tokens
 
-DATABASE_ENV = "BOARDROOM_DATABASE"
+DATABASE_ENV = store.DATABASE_ENV
 PORT_ENV = "BOARDROOM_PORT"
 DEFAULT_PORT = 8000
 MAX_BODY = 64 * 1024
 OK = 200
 CREATED = 201
 BAD_REQUEST = 400
+UNAUTHORIZED = 401
+FORBIDDEN = 403
 NOT_FOUND = 404
 TOO_LARGE = 413
 UNAVAILABLE = 503
@@ -46,12 +48,15 @@ def make_handler(connection: sqlite3.Connection) -> type[BaseHTTPRequestHandler]
             elif path == "/readyz":
                 ready = locked(store.database_is_ready)
                 self.send_json(OK if ready else UNAVAILABLE, {"status": "ready" if ready else "not_ready"})
+            elif path == "/whoami":
+                self.respond(OK, lambda: self.authorize(None))
             elif path == "/decisions":
-                self.send_json(OK, {"decisions": locked(store.list_decisions)})
+                self.respond(OK, lambda: self.read(lambda: {"decisions": locked(store.list_decisions)}))
             elif path == "/okrs":
-                self.send_json(OK, {"okrs": locked(store.list_okrs)})
+                self.respond(OK, lambda: self.read(lambda: {"okrs": locked(store.list_okrs)}))
             elif values:
-                self.respond(OK, lambda: {"values": locked(store.list_okr_values, int(values.group(1)))})
+                okr_id = int(values.group(1))
+                self.respond(OK, lambda: self.read(lambda: {"values": locked(store.list_okr_values, okr_id)}))
             else:
                 self.send_json(NOT_FOUND, {"error": "not_found"})
 
@@ -59,13 +64,34 @@ def make_handler(connection: sqlite3.Connection) -> type[BaseHTTPRequestHandler]
             path = self.path.split("?", 1)[0]
             values = OKR_VALUES_PATH.match(path)
             if path == "/decisions":
-                self.respond(CREATED, lambda: locked(store.create_decision, self.read_json()))
+                self.respond(CREATED, lambda: self.write(store.create_decision))
             elif path == "/okrs":
-                self.respond(CREATED, lambda: locked(store.create_okr, self.read_json()))
+                self.respond(CREATED, lambda: self.write(store.create_okr))
             elif values:
-                self.respond(OK, lambda: locked(store.record_okr_value, int(values.group(1)), self.read_json()))
+                okr_id = int(values.group(1))
+                self.respond(OK, lambda: self.write(lambda db, body, who: store.record_okr_value(db, okr_id, body, who)))
             else:
                 self.send_json(NOT_FOUND, {"error": "not_found"})
+
+        def authorize(self, capability: str | None) -> dict[str, Any]:
+            """Accept only live Boardroom-minted tokens; tokens from any other issuer are unknown here."""
+            scheme, _, token = self.headers.get("Authorization", "").partition(" ")
+            caller = locked(tokens.authenticate, token.strip()) if scheme.lower() == "bearer" else None
+            if caller is None:
+                self.close_connection = True
+                raise BadRequest(UNAUTHORIZED, "unauthorized")
+            if capability is not None and capability not in caller["capabilities"]:
+                self.close_connection = True
+                raise BadRequest(FORBIDDEN, f"needs {capability}")
+            return {"participant": caller["participant"], "capabilities": caller["capabilities"]}
+
+        def read(self, action: Callable[[], Any]) -> Any:
+            self.authorize(None)
+            return action()
+
+        def write(self, action: Callable[[sqlite3.Connection, Any, str], Any]) -> Any:
+            caller = self.authorize(tokens.WRITE)
+            return locked(action, self.read_json(), caller["participant"])
 
         def respond(self, status: int, action: Callable[[], Any]) -> None:
             try:
@@ -97,6 +123,8 @@ def make_handler(connection: sqlite3.Connection) -> type[BaseHTTPRequestHandler]
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
+            if status == UNAUTHORIZED:
+                self.send_header("WWW-Authenticate", 'Bearer realm="boardroom"')
             self.end_headers()
             self.wfile.write(payload)
 
@@ -109,7 +137,9 @@ def make_handler(connection: sqlite3.Connection) -> type[BaseHTTPRequestHandler]
 def build_server(database: str, port: int) -> ThreadingHTTPServer:
     store.ensure_parent(database)
     connection = store.open_store(database)
-    return ThreadingHTTPServer(("0.0.0.0", port), make_handler(connection))
+    server = ThreadingHTTPServer(("0.0.0.0", port), make_handler(connection))
+    server.connection = connection  # type: ignore[attr-defined]
+    return server
 
 
 def main() -> None:

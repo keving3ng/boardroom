@@ -5,6 +5,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
+DATABASE_ENV = "BOARDROOM_DATABASE"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_info (
     key TEXT PRIMARY KEY,
@@ -35,8 +36,22 @@ CREATE TABLE IF NOT EXISTS okr_values (
     recorded_at TEXT NOT NULL,
     PRIMARY KEY (okr_id, day)
 );
+CREATE TABLE IF NOT EXISTS participants (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tokens (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    participant_id INTEGER NOT NULL REFERENCES participants (id),
+    token_hash TEXT NOT NULL UNIQUE,
+    capabilities TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    revoked_at TEXT
+);
 """
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
+ATTRIBUTION_COLUMNS = {"decisions": "created_by", "okrs": "created_by", "okr_values": "recorded_by"}
 
 
 class InvalidInput(ValueError):
@@ -52,6 +67,7 @@ def open_store(path: str) -> sqlite3.Connection:
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     connection.executescript(SCHEMA)
+    _add_attribution_columns(connection)
     connection.execute(
         "INSERT INTO schema_info (key, value) VALUES ('version', ?) "
         "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -59,6 +75,13 @@ def open_store(path: str) -> sqlite3.Connection:
     )
     connection.commit()
     return connection
+
+
+def _add_attribution_columns(connection: sqlite3.Connection) -> None:
+    for table, column in ATTRIBUTION_COLUMNS.items():
+        columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
+        if column not in columns:
+            connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
 
 
 def database_is_ready(connection: sqlite3.Connection) -> bool:
@@ -107,7 +130,7 @@ def _fields(fields: Any) -> dict[str, Any]:
     return fields
 
 
-def create_decision(connection: sqlite3.Connection, fields: Any) -> dict[str, Any]:
+def create_decision(connection: sqlite3.Connection, fields: Any, participant: str = "") -> dict[str, Any]:
     fields = _fields(fields)
     row = (
         _text(fields, "title"),
@@ -115,10 +138,12 @@ def create_decision(connection: sqlite3.Connection, fields: Any) -> dict[str, An
         _text(fields, "rationale", required=False),
         _day(fields, "decided_on", date.today().isoformat()),
         _now(),
+        participant,
     )
     with connection:
         cursor = connection.execute(
-            "INSERT INTO decisions (title, decision, rationale, decided_on, created_at) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO decisions (title, decision, rationale, decided_on, created_at, created_by) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
             row,
         )
     return get_decision(connection, cursor.lastrowid)
@@ -134,7 +159,7 @@ def list_decisions(connection: sqlite3.Connection) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
-def create_okr(connection: sqlite3.Connection, fields: Any) -> dict[str, Any]:
+def create_okr(connection: sqlite3.Connection, fields: Any, participant: str = "") -> dict[str, Any]:
     fields = _fields(fields)
     row = (
         _text(fields, "objective"),
@@ -144,11 +169,12 @@ def create_okr(connection: sqlite3.Connection, fields: Any) -> dict[str, Any]:
         _number(fields, "target"),
         _day(fields, "target_date"),
         _now(),
+        participant,
     )
     with connection:
         cursor = connection.execute(
-            "INSERT INTO okrs (objective, key_result, unit, baseline, target, target_date, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO okrs (objective, key_result, unit, baseline, target, target_date, created_at, created_by) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             row,
         )
     return get_okr(connection, cursor.lastrowid)
@@ -166,16 +192,19 @@ def list_okrs(connection: sqlite3.Connection) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
-def record_okr_value(connection: sqlite3.Connection, okr_id: int, fields: Any) -> dict[str, Any]:
+def record_okr_value(
+    connection: sqlite3.Connection, okr_id: int, fields: Any, participant: str = ""
+) -> dict[str, Any]:
     fields = _fields(fields)
     get_okr(connection, okr_id)
     day = _day(fields, "day")
     value = _number(fields, "value")
     with connection:
         connection.execute(
-            "INSERT INTO okr_values (okr_id, day, value, recorded_at) VALUES (?, ?, ?, ?) "
-            "ON CONFLICT (okr_id, day) DO UPDATE SET value = excluded.value, recorded_at = excluded.recorded_at",
-            (okr_id, day, value, _now()),
+            "INSERT INTO okr_values (okr_id, day, value, recorded_at, recorded_by) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT (okr_id, day) DO UPDATE SET value = excluded.value, "
+            "recorded_at = excluded.recorded_at, recorded_by = excluded.recorded_by",
+            (okr_id, day, value, _now(), participant),
         )
     return {"okr_id": okr_id, "day": day, "value": value}
 

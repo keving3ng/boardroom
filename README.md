@@ -6,9 +6,25 @@ This repository is public. It must never contain secrets, tokens, internal hostn
 
 ## API
 
-- `GET /healthz`, `GET /readyz`: health checks.
+Every route except the health checks needs `Authorization: Bearer <token>` with a token Boardroom minted itself. Tokens from any other issuer, including Workbench tokens, get 401. Reads need any live token; `POST` routes need the `boardroom_write` capability (403 otherwise). `boardroom_approve` is the capability for approvals. Each write records the participant that made it (`created_by` / `recorded_by`).
+
+- `GET /healthz`, `GET /readyz`: health checks, no token.
+- `GET /whoami`: the participant and capabilities of the calling token.
 - `GET /decisions`, `POST /decisions` with `title`, `decision`, optional `rationale` and `decided_on` (YYYY-MM-DD, default today).
 - `GET /okrs`, `POST /okrs` with `objective`, `key_result`, `target`, `target_date`, optional `unit` and `baseline`.
 - `GET /okrs/{id}/values`, `POST /okrs/{id}/values` with `day` and `value`: one value per OKR per day; posting the same day again replaces it.
+
+## Participants and tokens
+
+A participant (for example `chief-of-staff` or `bullpen`) is created when its first token is minted. Only a SHA-256 hash of each token is stored; the token is printed once, on mint. Run these where the database is (in the container, `BOARDROOM_DATABASE` is already set):
+
+```
+python3 -m boardroom.tokens mint chief-of-staff boardroom_write
+python3 -m boardroom.tokens mint bullpen boardroom_write boardroom_approve
+python3 -m boardroom.tokens list
+python3 -m boardroom.tokens revoke <token id>
+```
+
+Put a minted token straight into the vault; never paste it into a ticket, chat or log.
 
 Run tests with `python3 -m unittest discover -s tests`.

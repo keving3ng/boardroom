@@ -5,13 +5,15 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from boardroom import tokens
 from boardroom.server import build_server
 
 
-class HealthRoutesTest(unittest.TestCase):
+class ServerCase(unittest.TestCase):
     def setUp(self) -> None:
         self.server = build_server(":memory:", 0)
         self.port = self.server.server_address[1]
+        self.token = tokens.mint(self.server.connection, "chief-of-staff", [tokens.WRITE])["token"]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def tearDown(self) -> None:
@@ -24,15 +26,21 @@ class HealthRoutesTest(unittest.TestCase):
     def post(self, path: str, body: Any) -> tuple[int, Any]:
         return self.request(path, json.dumps(body).encode("utf-8"))
 
-    def request(self, path: str, data: bytes | None = None) -> tuple[int, Any]:
+    def request(self, path: str, data: bytes | None = None, token: str | None = "default") -> tuple[int, Any]:
         url = f"http://127.0.0.1:{self.port}{path}"
-        request = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+        headers = {"Content-Type": "application/json"}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {self.token if token == 'default' else token}"
+        request = urllib.request.Request(url, data=data, headers=headers)
         try:
             with urllib.request.urlopen(request) as response:
                 return response.status, json.loads(response.read())
         except urllib.error.HTTPError as error:
             return error.code, json.loads(error.read())
 
+
+
+class HealthRoutesTest(ServerCase):
     def test_healthz_is_ok_while_the_process_runs(self) -> None:
         self.assertEqual(self.get("/healthz"), (200, {"status": "ok"}))
 
@@ -46,6 +54,7 @@ class HealthRoutesTest(unittest.TestCase):
         status, created = self.post("/decisions", {"title": "Keep SQLite", "decision": "Use SQLite", "decided_on": "2026-12-18"})
         self.assertEqual(status, 201)
         self.assertEqual(created["title"], "Keep SQLite")
+        self.assertEqual(created["created_by"], "chief-of-staff")
         status, body = self.get("/decisions")
         self.assertEqual(status, 200)
         self.assertEqual([d["id"] for d in body["decisions"]], [created["id"]])
@@ -67,6 +76,55 @@ class HealthRoutesTest(unittest.TestCase):
         self.assertEqual(self.post("/okrs/42/values", {"day": "2026-12-18", "value": 1}), (404, {"error": "okr_not_found"}))
         self.assertEqual(self.get("/okrs/42/values"), (404, {"error": "okr_not_found"}))
         self.assertEqual(self.post("/nope", {})[0], 404)
+
+
+class TokenAuthTest(ServerCase):
+    DECISION = {"title": "T", "decision": "D"}
+
+    def post_as(self, token: str | None, path: str = "/decisions") -> tuple[int, Any]:
+        return self.request(path, json.dumps(self.DECISION).encode("utf-8"), token=token)
+
+    def test_health_routes_need_no_token(self) -> None:
+        self.assertEqual(self.request("/healthz", token=None)[0], 200)
+        self.assertEqual(self.request("/readyz", token=None)[0], 200)
+
+    def test_chief_of_staff_posts_with_its_own_boardroom_token(self) -> None:
+        self.assertEqual(
+            self.get("/whoami"), (200, {"participant": "chief-of-staff", "capabilities": [tokens.WRITE]})
+        )
+        status, created = self.post_as(self.token)
+        self.assertEqual((status, created["created_by"]), (201, "chief-of-staff"))
+
+    def test_tokens_not_minted_by_boardroom_are_refused_on_every_boardroom_route(self) -> None:
+        foreign = ["wb_" + "x" * 43, "br_" + "x" * 43, self.token + "x", ""]
+        for token in foreign + [None]:
+            with self.subTest(token=token):
+                self.assertEqual(self.post_as(token), (401, {"error": "unauthorized"}))
+                for path in ("/decisions", "/okrs", "/okrs/1/values", "/whoami"):
+                    self.assertEqual(self.request(path, token=token)[0], 401)
+        self.assertEqual(self.get("/decisions")[1]["decisions"], [])
+
+    def test_basic_or_unprefixed_schemes_are_refused(self) -> None:
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/decisions", headers={"Authorization": f"Basic {self.token}"}
+        )
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request)
+        self.assertEqual(caught.exception.code, 401)
+        self.assertIn("Bearer", caught.exception.headers["WWW-Authenticate"])
+
+    def test_revoked_token_is_refused(self) -> None:
+        minted = tokens.mint(self.server.connection, "bullpen", [tokens.WRITE, tokens.APPROVE])
+        self.assertEqual(self.post_as(minted["token"])[0], 201)
+        tokens.revoke(self.server.connection, minted["id"])
+        self.assertEqual(self.post_as(minted["token"])[0], 401)
+
+    def test_writing_needs_the_write_capability(self) -> None:
+        approver = tokens.mint(self.server.connection, "bullpen", [tokens.APPROVE])["token"]
+        self.assertEqual(self.request("/decisions", token=approver)[0], 200)
+        self.assertEqual(self.post_as(approver), (403, {"error": "needs boardroom_write"}))
+        self.assertEqual(self.post_as(approver, "/okrs")[0], 403)
+        self.assertEqual(self.post_as(approver, "/okrs/1/values")[0], 403)
 
 
 if __name__ == "__main__":
