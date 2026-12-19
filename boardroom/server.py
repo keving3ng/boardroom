@@ -1,4 +1,4 @@
-"""HTTP service for Boardroom: health routes, decision log, OKRs and Workbench sync. Standard library only."""
+"""HTTP service for Boardroom: health routes, decision log, OKRs, Workbench sync and OKR collectors. Standard library only."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from boardroom import store, sync, tokens, workbench
+from boardroom import collectors, store, sync, tokens, workbench
 
 DATABASE_ENV = store.DATABASE_ENV
 PORT_ENV = "BOARDROOM_PORT"
@@ -29,6 +29,7 @@ TOO_LARGE = 413
 UNAVAILABLE = 503
 OKR_VALUES_PATH = re.compile(r"^/okrs/(\d+)/values$")
 WORKBENCH_PATH = re.compile(r"^/workbench/([a-z_]+)$")
+METRIC_PATH = re.compile(r"^/metrics/([a-z][a-z0-9_]{0,63})$")
 ASK_RESOLVE_PATH = re.compile(r"^/asks/([A-Za-z0-9_.:-]{1,128})/resolve$")
 DEFAULT_LIST_LIMIT = 100
 MAX_LIST_LIMIT = 1000
@@ -53,6 +54,7 @@ def make_handler(connection: sqlite3.Connection, lock: threading.Lock | None = N
             path, _, query = self.path.partition("?")
             values = OKR_VALUES_PATH.match(path)
             synced = WORKBENCH_PATH.match(path)
+            metric = METRIC_PATH.match(path)
             if path == "/healthz":
                 self.send_json(OK, {"status": "ok"})
             elif path == "/readyz":
@@ -73,6 +75,17 @@ def make_handler(connection: sqlite3.Connection, lock: threading.Lock | None = N
                 resource = synced.group(1)
                 limit = list_limit(query)
                 self.respond(OK, lambda: self.read(lambda: {resource: locked(sync.list_records, resource, limit)}))
+            elif path == "/collectors/status":
+                self.respond(OK, lambda: self.read(lambda: locked(collectors.collector_status)))
+            elif path == "/alerts":
+                open_only = urllib.parse.parse_qs(query).get("open", ["0"])[-1] in ("1", "true")
+                self.respond(OK, lambda: self.read(lambda: {"alerts": locked(collectors.list_alerts, open_only)}))
+            elif path == "/metrics":
+                self.respond(OK, lambda: self.read(lambda: {"metrics": locked(collectors.list_metrics)}))
+            elif metric:
+                name = metric.group(1)
+                self.respond(OK, lambda: self.read(lambda: {"metric": name, "values": locked(
+                    collectors.list_metric_values, name)}))
             else:
                 self.send_json(NOT_FOUND, {"error": "not_found"})
 
@@ -87,6 +100,8 @@ def make_handler(connection: sqlite3.Connection, lock: threading.Lock | None = N
             elif values:
                 okr_id = int(values.group(1))
                 self.respond(OK, lambda: self.write(lambda db, body, who: store.record_okr_value(db, okr_id, body, who)))
+            elif path == "/restarts":
+                self.respond(OK, lambda: self.write(collectors.record_restart))
             elif ask:
                 ask_id = ask.group(1)
                 self.respond(
@@ -168,10 +183,17 @@ def list_limit(query: str) -> int:
 class BoardroomServer(ThreadingHTTPServer):
     connection: sqlite3.Connection
     sync_scheduler: sync.SyncScheduler | None = None
+    collector_scheduler: collectors.CollectorScheduler | None = None
+
+    def start_schedulers(self) -> None:
+        for scheduler in (self.sync_scheduler, self.collector_scheduler):
+            if scheduler is not None:
+                scheduler.start()
 
     def server_close(self) -> None:
-        if self.sync_scheduler is not None:
-            self.sync_scheduler.stop(timeout=5)
+        for scheduler in (self.sync_scheduler, self.collector_scheduler):
+            if scheduler is not None:
+                scheduler.stop(timeout=5)
         super().server_close()
 
 
@@ -184,15 +206,19 @@ def build_server(database: str, port: int, environ: dict[str, str] | None = None
     store.ensure_parent(database)
     connection = store.open_store(database)
     sync.ensure_sync_schema(connection)
+    collectors.ensure_collector_schema(connection)
     lock = threading.Lock()
     scheduler = None
     client = workbench.client_from_environment(environ)
     if client is not None:
         interval = float(environ.get(sync.INTERVAL_ENV, sync.DEFAULT_INTERVAL))
         scheduler = sync.SyncScheduler(connection, client, interval, lock, report_sync_error)
+    jobs = collectors.jobs_from_environment(environ, workbench_on=client is not None)
+    collector_scheduler = collectors.CollectorScheduler(connection, lock, jobs, collectors.webhook_notifier(environ))
     server = BoardroomServer(("0.0.0.0", port), make_handler(connection, lock))
     server.connection = connection
     server.sync_scheduler = scheduler
+    server.collector_scheduler = collector_scheduler
     return server
 
 
@@ -200,8 +226,7 @@ def main() -> None:
     database = os.environ[DATABASE_ENV]
     port = int(os.environ.get(PORT_ENV, DEFAULT_PORT))
     server = build_server(database, port, dict(os.environ))
-    if server.sync_scheduler is not None:
-        server.sync_scheduler.start()
+    server.start_schedulers()
     server.serve_forever()
 
 

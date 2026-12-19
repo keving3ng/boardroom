@@ -1,5 +1,6 @@
 """SQLite storage for Boardroom. The database path comes from configuration, never from code."""
 
+import re
 import sqlite3
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -50,7 +51,8 @@ CREATE TABLE IF NOT EXISTS tokens (
     revoked_at TEXT
 );
 """
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
+METRIC_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 ATTRIBUTION_COLUMNS = {"decisions": "created_by", "okrs": "created_by", "okr_values": "recorded_by"}
 
 
@@ -68,6 +70,7 @@ def open_store(path: str) -> sqlite3.Connection:
     connection.execute("PRAGMA foreign_keys = ON")
     connection.executescript(SCHEMA)
     _add_attribution_columns(connection)
+    _add_metric_column(connection)
     connection.execute(
         "INSERT INTO schema_info (key, value) VALUES ('version', ?) "
         "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -82,6 +85,12 @@ def _add_attribution_columns(connection: sqlite3.Connection) -> None:
         columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
         if column not in columns:
             connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+
+
+def _add_metric_column(connection: sqlite3.Connection) -> None:
+    columns = {row["name"] for row in connection.execute("PRAGMA table_info(okrs)")}
+    if "metric" not in columns:
+        connection.execute("ALTER TABLE okrs ADD COLUMN metric TEXT")
 
 
 def database_is_ready(connection: sqlite3.Connection) -> bool:
@@ -130,6 +139,15 @@ def _fields(fields: Any) -> dict[str, Any]:
     return fields
 
 
+def _metric(fields: dict[str, Any]) -> str | None:
+    value = fields.get("metric")
+    if value is None:
+        return None
+    if not isinstance(value, str) or not METRIC_NAME.fullmatch(value):
+        raise InvalidInput("metric must be a series name like runner_success_pct")
+    return value
+
+
 def create_decision(connection: sqlite3.Connection, fields: Any, participant: str = "") -> dict[str, Any]:
     fields = _fields(fields)
     row = (
@@ -170,11 +188,12 @@ def create_okr(connection: sqlite3.Connection, fields: Any, participant: str = "
         _day(fields, "target_date"),
         _now(),
         participant,
+        _metric(fields),
     )
     with connection:
         cursor = connection.execute(
-            "INSERT INTO okrs (objective, key_result, unit, baseline, target, target_date, created_at, created_by) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO okrs (objective, key_result, unit, baseline, target, target_date, created_at, created_by, "
+            "metric) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             row,
         )
     return get_okr(connection, cursor.lastrowid)

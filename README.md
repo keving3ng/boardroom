@@ -11,13 +11,19 @@ Every route except the health checks needs `Authorization: Bearer <token>` with 
 - `GET /healthz`, `GET /readyz`: health checks, no token.
 - `GET /whoami`: the participant and capabilities of the calling token.
 - `GET /decisions`, `POST /decisions` with `title`, `decision`, optional `rationale` and `decided_on` (YYYY-MM-DD, default today).
-- `GET /okrs`, `POST /okrs` with `objective`, `key_result`, `target`, `target_date`, optional `unit` and `baseline`.
+- `GET /okrs`, `POST /okrs` with `objective`, `key_result`, `target`, `target_date`, optional `unit`, `baseline` and `metric` (a collector series whose daily values are copied into the OKR).
 - `GET /okrs/{id}/values`, `POST /okrs/{id}/values` with `day` and `value`: one value per OKR per day; posting the same day again replaces it.
 - `GET /sync/status`: Workbench sync cursors, the last run and how many `ask_resolved` events wait to be sent.
-- `GET /workbench/{resource}?limit=N` for `tasks`, `usage`, `task_events`, `run_metrics`, `mcp_calls`: synced Workbench records, newest first (default 100, at most 1000).
+- `GET /workbench/{resource}?limit=N` for `tasks`, `usage`, `task_events`, `run_metrics`, `mcp_calls`, `auth_daily`: synced Workbench records, newest first (default 100, at most 1000).
+- `GET /collectors/status`: each OKR collector job's heartbeat, whether it is overdue, its series and open alerts.
+- `GET /metrics`, `GET /metrics/{metric}`: the daily series the collectors write, with the counts and rule behind each value.
+- `GET /alerts?open=1`: missed-run alerts.
+- `POST /restarts` with `service`, `started_at`, `start_event`, optional `ready_at` and `end_event`: a runner or controller restart, for the time-to-recover OKR.
 - `POST /asks/{ask_id}/resolve` with `resolution`: needs `boardroom_approve`. Queues an `ask_resolved` event that the next sync run posts to Workbench.
 
 Boardroom pulls changed records from Workbench on a schedule; Workbench never writes into Boardroom. See [docs/workbench-sync.md](docs/workbench-sync.md).
+
+Scheduled collector jobs compute the platform OKRs (runner pickup and peak queue time, runner success rate, Actions minutes share, CI time per PR, agent completion rate, auth coverage, time to recover) as daily series, each with a heartbeat and a missed-run alert. See [docs/okr-collectors.md](docs/okr-collectors.md).
 
 ## Participants and tokens
 

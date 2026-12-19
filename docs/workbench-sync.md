@@ -12,7 +12,7 @@ Boardroom pulls from Workbench on a schedule. Workbench never writes into Boardr
 
 ## What Boardroom expects from Workbench
 
-Read, one endpoint per resource: `tasks`, `usage`, `task_events`, `run_metrics`, `mcp_calls` (the raw MCP call log).
+Read, one endpoint per resource: `tasks`, `usage`, `task_events`, `run_metrics`, `mcp_calls` (the raw MCP call log), `auth_daily` (daily authenticated and unauthenticated request counts, used by the OKR collectors).
 
 ```
 GET /api/v1/sync/<resource>?limit=N[&updated_after=<updated_at>&after_id=<id>]

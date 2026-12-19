@@ -14,7 +14,7 @@ from typing import Any
 URL_ENV = "WORKBENCH_URL"
 TOKEN_FILE_ENV = "WORKBENCH_TOKEN_FILE"
 DEFAULT_TIMEOUT = 30.0
-RESOURCES = ("tasks", "usage", "task_events", "run_metrics", "mcp_calls")
+RESOURCES = ("tasks", "usage", "task_events", "run_metrics", "mcp_calls", "auth_daily")
 
 
 class WorkbenchError(Exception):

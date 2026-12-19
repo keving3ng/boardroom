@@ -245,9 +245,9 @@ class ScheduledSyncTest(unittest.TestCase):
         elapsed = self.wait_for(lambda: (self.task_in_boardroom("T-9") or {}).get("status") == "done", self.interval * 2)
         self.assertLess(elapsed, self.interval + 0.2)
 
+        self.wait_for(lambda: self.status()["last_run"]["status"] == "ok", self.interval * 2)
         status = self.status()
         self.assertEqual(status["cursors"]["tasks"]["updated_at"], "2026-12-19T06:00:00Z")
-        self.assertEqual(status["last_run"]["status"], "ok")
         self.assertEqual(status["outbox_pending"], 0)
 
     def test_synced_tasks_are_listed_newest_first(self) -> None:
