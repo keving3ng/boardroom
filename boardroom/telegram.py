@@ -1,0 +1,326 @@
+"""The Boardroom Telegram bot: owns the Boardroom forum topics and posts Ask records into them.
+
+Boardroom has its own bot (separate from the Leon and Bullpen bots). It creates the topics it needs
+in the configured forum group, posts each new ask with Approve and Reject buttons, and long-polls
+for button presses. Only a press from the configured approver's Telegram id resolves an ask.
+
+Telegram calls never run under the database lock. The bot token is only ever read from a file and
+never appears in a log line, an error message or a repr.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import sys
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Protocol
+
+from boardroom import asks
+from boardroom.store import InvalidInput
+
+TOKEN_FILE_ENV = "BOARDROOM_TELEGRAM_TOKEN_FILE"
+CHAT_ID_ENV = "BOARDROOM_TELEGRAM_CHAT_ID"
+APPROVER_ID_ENV = "BOARDROOM_TELEGRAM_APPROVER_ID"
+APPROVER_NAME_ENV = "BOARDROOM_TELEGRAM_APPROVER_NAME"
+API_URL_ENV = "BOARDROOM_TELEGRAM_API_URL"
+POLL_TIMEOUT_ENV = "BOARDROOM_TELEGRAM_POLL_TIMEOUT"
+DEFAULT_API_URL = "https://api.telegram.org"
+DEFAULT_APPROVER_NAME = "kevin"
+DEFAULT_POLL_TIMEOUT = 25
+CALLBACK_PREFIX = "ask"
+LABELS = {asks.APPROVED: "Approved", asks.REJECTED: "Rejected"}
+
+TELEGRAM_SCHEMA = """
+CREATE TABLE IF NOT EXISTS telegram_topics (
+    chat_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    message_thread_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (chat_id, name)
+);
+CREATE TABLE IF NOT EXISTS telegram_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+
+class TelegramError(Exception):
+    """A Bot API call failed. The message names the method and status, never the token or URL."""
+
+
+class Api(Protocol):
+    def call(self, method: str, params: dict[str, Any], timeout: float | None = None) -> Any: ...
+
+
+class TelegramClient:
+    def __init__(self, token: str, api_url: str = DEFAULT_API_URL, timeout: float = 30.0) -> None:
+        self._token = token
+        self.api_url = api_url.rstrip("/")
+        self.timeout = timeout
+
+    def __repr__(self) -> str:
+        return f"TelegramClient(api_url={self.api_url!r})"
+
+    def call(self, method: str, params: dict[str, Any], timeout: float | None = None) -> Any:
+        request = urllib.request.Request(
+            f"{self.api_url}/bot{self._token}/{method}",
+            data=json.dumps(params).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout or self.timeout) as response:
+                body = json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            description = _description(error)
+            raise TelegramError(f"{method}: HTTP {error.code}{description}") from None
+        except (urllib.error.URLError, OSError, ValueError) as error:
+            raise TelegramError(f"{method}: {type(error).__name__}") from None
+        if not isinstance(body, dict) or not body.get("ok"):
+            raise TelegramError(f"{method}: not ok")
+        return body.get("result")
+
+
+def _description(error: urllib.error.HTTPError) -> str:
+    try:
+        text = json.loads(error.read()).get("description", "")
+    except Exception:
+        return ""
+    return f" {str(text)[:200]}" if isinstance(text, str) and text else ""
+
+
+def ensure_telegram_schema(connection: sqlite3.Connection) -> None:
+    connection.executescript(TELEGRAM_SCHEMA)
+    connection.commit()
+
+
+def get_state(connection: sqlite3.Connection, key: str) -> str | None:
+    row = connection.execute("SELECT value FROM telegram_state WHERE key = ?", (key,)).fetchone()
+    return None if row is None else row[0]
+
+
+def set_state(connection: sqlite3.Connection, key: str, value: str) -> None:
+    with connection:
+        connection.execute(
+            "INSERT INTO telegram_state (key, value) VALUES (?, ?) "
+            "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+
+
+def topic_thread(connection: sqlite3.Connection, chat_id: str, name: str) -> int | None:
+    row = connection.execute(
+        "SELECT message_thread_id FROM telegram_topics WHERE chat_id = ? AND name = ?", (chat_id, name)
+    ).fetchone()
+    return None if row is None else int(row[0])
+
+
+def ask_text(ask: dict[str, Any]) -> str:
+    parts = [f"Ask #{ask['id']}: {ask['question']}"]
+    if ask["detail"]:
+        parts.append(ask["detail"])
+    parts.append(f"From {ask['created_by']}")
+    return "\n\n".join(parts)
+
+
+def buttons(ask_id: int) -> dict[str, Any]:
+    return {
+        "inline_keyboard": [[
+            {"text": "Approve", "callback_data": f"{CALLBACK_PREFIX}:{ask_id}:approve"},
+            {"text": "Reject", "callback_data": f"{CALLBACK_PREFIX}:{ask_id}:reject"},
+        ]]
+    }
+
+
+def parse_callback(data: Any) -> tuple[int, str] | None:
+    if not isinstance(data, str):
+        return None
+    prefix, _, rest = data.partition(":")
+    ask_id, _, action = rest.partition(":")
+    if prefix != CALLBACK_PREFIX or not ask_id.isdigit() or action not in asks.ACTIONS:
+        return None
+    return int(ask_id), action
+
+
+class Bot:
+    def __init__(
+        self,
+        connection: sqlite3.Connection,
+        lock: threading.Lock,
+        api: Api,
+        chat_id: str,
+        approver_id: str | None,
+        approver_name: str = DEFAULT_APPROVER_NAME,
+        poll_timeout: int = DEFAULT_POLL_TIMEOUT,
+        report: Callable[[str], None] | None = None,
+    ) -> None:
+        self.connection = connection
+        self.lock = lock
+        self.api = api
+        self.chat_id = str(chat_id)
+        self.approver_id = str(approver_id) if approver_id else None
+        self.approver_name = approver_name
+        self.poll_timeout = poll_timeout
+        self.report = report or (lambda line: print(line, file=sys.stderr))
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="telegram-bot", daemon=True)
+
+    def locked(self, action: Callable[..., Any], *args: Any) -> Any:
+        with self.lock:
+            return action(self.connection, *args)
+
+    def topic(self, name: str) -> int:
+        """The bot owns its topics: it creates each one the first time an ask needs it."""
+        thread = self.locked(topic_thread, self.chat_id, name)
+        if thread is not None:
+            return thread
+        created = self.api.call("createForumTopic", {"chat_id": self.chat_id, "name": name})
+        thread = int(created["message_thread_id"])
+
+        def store(db: sqlite3.Connection) -> None:
+            with db:
+                db.execute(
+                    "INSERT OR IGNORE INTO telegram_topics (chat_id, name, message_thread_id, created_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (self.chat_id, name, thread, asks.utc_now()),
+                )
+
+        self.locked(store)
+        return self.locked(topic_thread, self.chat_id, name)
+
+    def post_pending(self) -> int:
+        posted = 0
+        for ask in self.locked(asks.unposted):
+            try:
+                thread = self.topic(ask["topic"])
+                message = self.api.call("sendMessage", {
+                    "chat_id": self.chat_id,
+                    "message_thread_id": thread,
+                    "text": ask_text(ask),
+                    "reply_markup": buttons(ask["id"]),
+                })
+                self.locked(asks.mark_posted, ask["id"], self.chat_id, thread, int(message["message_id"]))
+                posted += 1
+            except (TelegramError, KeyError, TypeError, ValueError) as error:
+                self.locked(asks.mark_post_failed, ask["id"], str(error))
+                self.report(f"telegram post of ask {ask['id']} failed: {error}")
+        return posted
+
+    def poll(self, timeout: int | None = None) -> int:
+        timeout = self.poll_timeout if timeout is None else timeout
+        offset = self.locked(get_state, "update_offset")
+        params: dict[str, Any] = {"timeout": timeout, "allowed_updates": ["callback_query"]}
+        if offset is not None:
+            params["offset"] = int(offset)
+        updates = self.api.call("getUpdates", params, timeout=timeout + 10)
+        handled = 0
+        for update in updates or []:
+            replies = self.locked(self.handle_update, update)
+            for method, reply in replies:
+                try:
+                    self.api.call(method, reply)
+                except TelegramError as error:
+                    self.report(f"telegram {error}")
+            handled += 1
+        self.locked(set_state, "last_poll_at", asks.utc_now())
+        return handled
+
+    def handle_update(self, connection: sqlite3.Connection, update: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+        """Record the press and advance the offset in one step; returns the Telegram replies to send."""
+        set_state(connection, "update_offset", str(int(update["update_id"]) + 1))
+        query = update.get("callback_query")
+        if not isinstance(query, dict):
+            return []
+        answer: dict[str, Any] = {"callback_query_id": query.get("id")}
+        message = query.get("message") or {}
+        parsed = parse_callback(query.get("data"))
+        sender = str((query.get("from") or {}).get("id", ""))
+        if parsed is None or str((message.get("chat") or {}).get("id")) != self.chat_id:
+            return [("answerCallbackQuery", {**answer, "text": "This button is not for Boardroom."})]
+        ask_id, action = parsed
+        try:
+            result = asks.press(connection, ask_id, action, sender, self.approver_id, self.approver_name)
+        except (asks.UnknownAsk, InvalidInput):
+            return [("answerCallbackQuery", {**answer, "text": "Unknown ask."})]
+        ask = result["ask"]
+        if result["outcome"] == "not_approver":
+            return [("answerCallbackQuery", {**answer, "text": "Only Kevin can approve asks.", "show_alert": True})]
+        label = LABELS[ask["status"]]
+        if result["outcome"] == "already_resolved":
+            return [("answerCallbackQuery", {**answer, "text": f"Already {label.lower()}."})]
+        edit = {
+            "chat_id": self.chat_id,
+            "message_id": ask["message_id"] or message.get("message_id"),
+            "text": f"{ask_text(ask)}\n\n{label} by {self.approver_name} at {ask['resolved_at']}",
+        }
+        return [("answerCallbackQuery", {**answer, "text": f"{label}."}), ("editMessageText", edit)]
+
+    def run_once(self, poll_timeout: int | None = None) -> None:
+        self.post_pending()
+        self.poll(poll_timeout)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self, timeout: float | None = None) -> None:
+        self._stop.set()
+        if self._thread.ident is not None:
+            self._thread.join(timeout)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.run_once()
+            except Exception as error:  # keep polling; record why this round failed
+                self.report(f"telegram bot round failed: {type(error).__name__}: {error}")
+                try:
+                    self.locked(set_state, "last_error", f"{asks.utc_now()} {type(error).__name__}: {error}")
+                except Exception:
+                    pass
+                self._stop.wait(5)
+
+
+def telegram_status(connection: sqlite3.Connection, bot: Bot | None) -> dict[str, Any]:
+    topics = [
+        {"name": name, "message_thread_id": thread}
+        for name, thread in connection.execute("SELECT name, message_thread_id FROM telegram_topics ORDER BY name")
+    ]
+    pending = connection.execute("SELECT COUNT(*) FROM asks WHERE posted_at IS NULL").fetchone()[0]
+    return {
+        "enabled": bot is not None,
+        "approver_set": bool(bot and bot.approver_id),
+        "topics": topics,
+        "asks_waiting_to_post": pending,
+        "last_poll_at": get_state(connection, "last_poll_at"),
+        "last_error": get_state(connection, "last_error"),
+    }
+
+
+def bot_from_environment(
+    environ: dict[str, str], connection: sqlite3.Connection, lock: threading.Lock
+) -> Bot | None:
+    token_file = environ.get(TOKEN_FILE_ENV)
+    if not token_file:
+        return None
+    token = Path(token_file).read_text(encoding="utf-8").strip()
+    if not token:
+        raise ValueError(f"{TOKEN_FILE_ENV} points at an empty file")
+    chat_id = environ.get(CHAT_ID_ENV, "").strip()
+    approver_id = environ.get(APPROVER_ID_ENV, "").strip()
+    if not chat_id or not approver_id:
+        raise ValueError(f"{TOKEN_FILE_ENV} needs {CHAT_ID_ENV} and {APPROVER_ID_ENV}")
+    client = TelegramClient(token, environ.get(API_URL_ENV, DEFAULT_API_URL))
+    return Bot(
+        connection,
+        lock,
+        client,
+        chat_id,
+        approver_id,
+        environ.get(APPROVER_NAME_ENV, "").strip() or DEFAULT_APPROVER_NAME,
+        int(environ.get(POLL_TIMEOUT_ENV, DEFAULT_POLL_TIMEOUT)),
+    )

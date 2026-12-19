@@ -1,4 +1,4 @@
-"""HTTP service for Boardroom: health routes, decision log, OKRs and their chart page, Workbench sync and OKR collectors. Standard library only."""
+"""HTTP service for Boardroom: health routes, decision log, OKRs and their chart page, Workbench sync, OKR collectors and Asks via the Boardroom Telegram bot. Standard library only."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from boardroom import charts, collectors, store, sync, tokens, workbench
+from boardroom import asks, charts, collectors, store, sync, telegram, tokens, workbench
 
 DATABASE_ENV = store.DATABASE_ENV
 PORT_ENV = "BOARDROOM_PORT"
@@ -30,6 +30,7 @@ UNAVAILABLE = 503
 OKR_VALUES_PATH = re.compile(r"^/okrs/(\d+)/values$")
 WORKBENCH_PATH = re.compile(r"^/workbench/([a-z_]+)$")
 METRIC_PATH = re.compile(r"^/metrics/([a-z][a-z0-9_]{0,63})$")
+ASK_PATH = re.compile(r"^/asks/(\d+)$")
 ASK_RESOLVE_PATH = re.compile(r"^/asks/([A-Za-z0-9_.:-]{1,128})/resolve$")
 PAGE_POLICY = (
     "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; "
@@ -46,7 +47,9 @@ class BadRequest(Exception):
         self.error = error
 
 
-def make_handler(connection: sqlite3.Connection, lock: threading.Lock | None = None) -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    connection: sqlite3.Connection, lock: threading.Lock | None = None, bot: telegram.Bot | None = None
+) -> type[BaseHTTPRequestHandler]:
     lock = lock or threading.Lock()
 
     def locked(action: Callable[..., Any], *args: Any) -> Any:
@@ -59,6 +62,7 @@ def make_handler(connection: sqlite3.Connection, lock: threading.Lock | None = N
             values = OKR_VALUES_PATH.match(path)
             synced = WORKBENCH_PATH.match(path)
             metric = METRIC_PATH.match(path)
+            ask = ASK_PATH.match(path)
             page = charts.static_file(path)
             if page is not None:
                 self.send_page(*page)
@@ -97,6 +101,14 @@ def make_handler(connection: sqlite3.Connection, lock: threading.Lock | None = N
                 name = metric.group(1)
                 self.respond(OK, lambda: self.read(lambda: {"metric": name, "values": locked(
                     collectors.list_metric_values, name)}))
+            elif path == "/asks":
+                status = urllib.parse.parse_qs(query).get("status", [None])[-1]
+                self.respond(OK, lambda: self.read(lambda: {"asks": locked(asks.list_asks, status)}))
+            elif ask:
+                ask_id = int(ask.group(1))
+                self.respond(OK, lambda: self.read(lambda: locked(asks.get_ask, ask_id)))
+            elif path == "/telegram/status":
+                self.respond(OK, lambda: self.read(lambda: locked(telegram.telegram_status, bot)))
             else:
                 self.send_json(NOT_FOUND, {"error": "not_found"})
 
@@ -111,6 +123,8 @@ def make_handler(connection: sqlite3.Connection, lock: threading.Lock | None = N
             elif values:
                 okr_id = int(values.group(1))
                 self.respond(OK, lambda: self.write(lambda db, body, who: store.record_okr_value(db, okr_id, body, who)))
+            elif path == "/asks":
+                self.respond(CREATED, lambda: self.write(asks.create_ask))
             elif path == "/restarts":
                 self.respond(OK, lambda: self.write(collectors.record_restart))
             elif ask:
@@ -151,6 +165,8 @@ def make_handler(connection: sqlite3.Connection, lock: threading.Lock | None = N
                 self.send_json(BAD_REQUEST, {"error": str(error)})
             except store.UnknownOkr:
                 self.send_json(NOT_FOUND, {"error": "okr_not_found"})
+            except asks.UnknownAsk:
+                self.send_json(NOT_FOUND, {"error": "ask_not_found"})
 
         def read_json(self) -> Any:
             try:
@@ -213,14 +229,18 @@ class BoardroomServer(ThreadingHTTPServer):
     connection: sqlite3.Connection
     sync_scheduler: sync.SyncScheduler | None = None
     collector_scheduler: collectors.CollectorScheduler | None = None
+    telegram_bot: telegram.Bot | None = None
+
+    def background(self) -> tuple[Any, ...]:
+        return (self.sync_scheduler, self.collector_scheduler, self.telegram_bot)
 
     def start_schedulers(self) -> None:
-        for scheduler in (self.sync_scheduler, self.collector_scheduler):
+        for scheduler in self.background():
             if scheduler is not None:
                 scheduler.start()
 
     def server_close(self) -> None:
-        for scheduler in (self.sync_scheduler, self.collector_scheduler):
+        for scheduler in self.background():
             if scheduler is not None:
                 scheduler.stop(timeout=5)
         super().server_close()
@@ -236,6 +256,8 @@ def build_server(database: str, port: int, environ: dict[str, str] | None = None
     connection = store.open_store(database)
     sync.ensure_sync_schema(connection)
     collectors.ensure_collector_schema(connection)
+    asks.ensure_ask_schema(connection)
+    telegram.ensure_telegram_schema(connection)
     lock = threading.Lock()
     scheduler = None
     client = workbench.client_from_environment(environ)
@@ -244,10 +266,12 @@ def build_server(database: str, port: int, environ: dict[str, str] | None = None
         scheduler = sync.SyncScheduler(connection, client, interval, lock, report_sync_error)
     jobs = collectors.jobs_from_environment(environ, workbench_on=client is not None)
     collector_scheduler = collectors.CollectorScheduler(connection, lock, jobs, collectors.webhook_notifier(environ))
-    server = BoardroomServer(("0.0.0.0", port), make_handler(connection, lock))
+    bot = telegram.bot_from_environment(environ, connection, lock)
+    server = BoardroomServer(("0.0.0.0", port), make_handler(connection, lock, bot))
     server.connection = connection
     server.sync_scheduler = scheduler
     server.collector_scheduler = collector_scheduler
+    server.telegram_bot = bot
     return server
 
 
