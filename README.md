@@ -41,4 +41,10 @@ python3 -m boardroom.tokens revoke <token id>
 
 Put a minted token straight into the vault; never paste it into a ticket, chat or log.
 
+Cut-over from Workbench tokens (done by hand, in this order):
+
+1. Mint `chief-of-staff` (`boardroom_write`) and `bullpen` (`boardroom_write boardroom_approve`) in the live Boardroom and put each token in the vault.
+2. Point Chief of Staff and Bullpen at Boardroom with their new tokens and check `GET /whoami` returns their participant.
+3. Revoke their old Workbench tokens in Workbench. Boardroom already refuses Workbench tokens on every route except the health checks and the `/okr` page shell.
+
 Run tests with `python3 -m unittest discover -s tests`.

@@ -84,6 +84,14 @@ class TokenAuthTest(ServerCase):
     def post_as(self, token: str | None, path: str = "/decisions") -> tuple[int, Any]:
         return self.request(path, json.dumps(self.DECISION).encode("utf-8"), token=token)
 
+    # Every data route, including those added after token auth, must refuse non-Boardroom tokens.
+    GUARDED_GETS = (
+        "/whoami", "/decisions", "/okrs", "/okrs/1/values", "/okr/data", "/sync/status", "/workbench/tasks",
+        "/collectors/status", "/alerts?open=1", "/metrics", "/metrics/runner_success_rate", "/asks?status=open",
+        "/asks/1", "/telegram/status",
+    )
+    GUARDED_POSTS = ("/decisions", "/okrs", "/okrs/1/values", "/asks", "/restarts", "/asks/1/resolve")
+
     def test_health_routes_need_no_token(self) -> None:
         self.assertEqual(self.request("/healthz", token=None)[0], 200)
         self.assertEqual(self.request("/readyz", token=None)[0], 200)
@@ -100,8 +108,10 @@ class TokenAuthTest(ServerCase):
         for token in foreign + [None]:
             with self.subTest(token=token):
                 self.assertEqual(self.post_as(token), (401, {"error": "unauthorized"}))
-                for path in ("/decisions", "/okrs", "/okrs/1/values", "/whoami"):
-                    self.assertEqual(self.request(path, token=token)[0], 401)
+                for path in self.GUARDED_GETS:
+                    self.assertEqual(self.request(path, token=token)[0], 401, path)
+                for path in self.GUARDED_POSTS:
+                    self.assertEqual(self.request(path, b"{}", token=token)[0], 401, path)
         self.assertEqual(self.get("/decisions")[1]["decisions"], [])
 
     def test_basic_or_unprefixed_schemes_are_refused(self) -> None:
