@@ -8,6 +8,8 @@ of None means the day had nothing to measure.
 from __future__ import annotations
 
 import bisect
+import json
+import re
 import statistics
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
@@ -374,4 +376,263 @@ def recovery_rows(restarts: Iterable[dict[str, Any]], days: list[str]) -> list[d
         detail = {"recovered": len(seconds), "not_recovered": entry["not_recovered"],
                   "services": sorted(str(name) for name in entry["services"]), "rule": RECOVERY_RULE}
         rows.append(_row(day, RECOVERY_MEAN, sum(seconds) / len(seconds) if seconds else None, detail))
+    return rows
+
+
+# Agent runs blocked by test policy (BENCH-229, migrated from Workbench's /api/okr/test-restrictions).
+POLICY_BLOCKS = "test_policy_blocked_runs"
+POLICY_BLOCKS_7D = "test_policy_blocked_runs_7d"
+POLICY_COVERAGE = "test_policy_block_coverage_pct"
+POLICY_INSTRUMENTED_SINCE = "2026-12-19"
+POLICY_WINDOW_DAYS = 7
+BLOCK_CLASSIFIED = "agent_block_classified"
+TEST_POLICY = "test_policy"
+OUTAGE = "outage"
+PRODUCT_ASSERTION = "product_assertion"
+RUN_START = "claim"
+RUN_RESUME = "claim_resumed"
+SAME_WRITE_SECONDS = 5.0
+# Workbench's classifier (workbench/test_restrictions.py at BENCH-229), unchanged.
+TEST_RESTRICTION = re.compile(
+    r'\b(?:test(?:s| suite)?(?: line| file| case| loc| size)? (?:budget|ceiling|cap)|'
+    r'max test (?:lines|files|cases)|duplicate test (?:name|method)s?|'
+    r'test suite breaks the testing rules|test (?:lines|files|cases), budget|'
+    r'test (?:suite|loc) (?:is .{1,35}over|exceeds)|'
+    r'(?:snapshots?|skipped tests?) (?:banned|forbidden|not allowed)|'
+    r'test (?:policy|restriction)s? (?:blocked|rejected|prevented)|'
+    r'test (?:lines|cases|files) (?:exceed|over))\b',
+    re.IGNORECASE,
+)
+OUTAGE_WORDING = re.compile(
+    r'\b(?:outage|(?:is|was|went|service|server|host) down|unavailable|unreachable|not reachable|connection (?:refused|reset)|timed? ?out|'
+    r'(?:http|status) 50[0-4]|50[234] (?:bad gateway|service unavailable|gateway timeout)|rate.?limit(?:ed)?|'
+    r'dns|network (?:error|failure)|runner (?:lost|offline)|lost communication|no runners?)\b',
+    re.IGNORECASE,
+)
+ASSERTION_WORDING = re.compile(
+    r'\b(?:assertion ?error|assertion (?:failed|failure)|assert(?:ion)?s? fail(?:ed|s|ing)?|'
+    r'(?:product|unit|integration|regression)? ?tests? (?:fail(?:ed|s|ing)?|red)|failing (?:tests?|assertions?))\b',
+    re.IGNORECASE,
+)
+POLICY_RULE = (
+    "Agent runs blocked by test policy (BENCH-229): a run is one agent's claim of a task, from its claim to the "
+    "next fresh claim of that task; resumes stay in the same run, so retries within a run count once. A run "
+    "counts on the UTC day of its first test-policy block. A block is an agent_block_classified event from "
+    "Workbench. Its blocker reason, when Boardroom can read it, is re-checked with Workbench's classifier: "
+    "outages (service down, timeouts, 5xx, rate limits, lost runners) and failing product assertions are "
+    "excluded even when the wording also names a test budget. Without a reason, Workbench's own category is "
+    "used. Days before the classifier went live (2026-12-19) or after the last successful Workbench sync have "
+    "no evidence and stay unknown, never zero."
+)
+POLICY_7D_RULE = (
+    "Sum of the daily count of agent runs blocked by test policy over the seven UTC days ending that day. "
+    "Unknown unless all seven days have evidence; the detail keeps the partial sum and how many days are known. "
+    "Parity with BENCH-229: bench_229_blocked is what Workbench's report counts for the same seven days (one per "
+    "test-policy block event); it equals this count plus retries deduplicated within a run plus blocks re-classified "
+    "as outages or product assertions, minus blocks re-classified as test policy from their reason. parity_ok says "
+    "whether that holds (a run whose blocks span midnight can shift one count between days)."
+)
+POLICY_COVERAGE_RULE = (
+    "Measurement coverage: share of blocked agent runs that day whose block Boardroom could classify (a "
+    "Workbench category or a readable blocker reason). Blocks without one (an agent moving a task to blocked "
+    "with no agent_block_classified event) are not counted in the daily value."
+)
+
+
+def _text(value: Any) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _json(value: Any) -> Any:
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return None
+    return value
+
+
+def blocker_reason(blocker: Any) -> str | None:
+    blocker = _json(blocker)
+    if isinstance(blocker, dict):
+        parts = [_text(blocker.get(key)) for key in ("reason", "cause")]
+        reason = " ".join(part for part in parts if part)
+        return reason or None
+    return None
+
+
+def classify_block(reason: str | None, workbench_category: str | None) -> str | None:
+    """test_policy, outage, product_assertion or other; None when there is no evidence at all."""
+    if reason is None:
+        return workbench_category if workbench_category in (TEST_POLICY, "other") else None
+    plain = reason.replace("-", " ").replace("_", " ")
+    if OUTAGE_WORDING.search(plain):
+        return OUTAGE
+    if TEST_RESTRICTION.search(plain):
+        return TEST_POLICY
+    if ASSERTION_WORDING.search(plain):
+        return PRODUCT_ASSERTION
+    return "other"
+
+
+def _block_reason(event: dict[str, Any], timeline: list[dict[str, Any]], position: int, task: dict[str, Any] | None,
+                  last_block: bool) -> str | None:
+    moment = parse_time(event.get("created_at"))
+    for other in timeline:
+        if other.get("kind") != "updated" or other.get("actor") != event.get("actor"):
+            continue
+        when = parse_time(other.get("created_at"))
+        changes = _json(other.get("body"))
+        if (when and moment and abs((when - moment).total_seconds()) <= SAME_WRITE_SECONDS
+                and isinstance(changes, dict) and changes.get("status") == "blocked"):
+            reason = blocker_reason(changes.get("blocker"))
+            if reason:
+                return reason
+    for other in timeline[position + 1:]:
+        if other.get("kind") == BLOCK_CLASSIFIED:
+            break
+        body = _json(other.get("body"))
+        if other.get("kind") == RUN_RESUME and isinstance(body, dict) and body.get("from") == "blocked":
+            return blocker_reason(body.get("blocker"))
+    if last_block and task and task.get("status") == "blocked":
+        return blocker_reason(task.get("blocker"))
+    return None
+
+
+def _ordered(events: Iterable[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    by_task: dict[str, list[dict[str, Any]]] = {}
+    for event in events:
+        if parse_time(event.get("created_at")) is not None:
+            by_task.setdefault(str(event.get("task_id")), []).append(event)
+    for timeline in by_task.values():
+        timeline.sort(key=lambda event: (parse_time(event["created_at"]), str(event.get("id", ""))))
+    return by_task
+
+
+def blocked_runs(tasks: Iterable[dict[str, Any]], events: Iterable[dict[str, Any]],
+                 human: str | None = None) -> list[dict[str, Any]]:
+    """Every agent run that was blocked, with its first block day, category and the raw block events."""
+    task_by_id = {str(task.get("id")): task for task in tasks}
+    runs: list[dict[str, Any]] = []
+    for task_id, timeline in _ordered(events).items():
+        open_runs: dict[str, dict[str, Any]] = {}
+        blocks = [index for index, event in enumerate(timeline) if event.get("kind") == BLOCK_CLASSIFIED]
+        for index, event in enumerate(timeline):
+            actor, kind = event.get("actor"), event.get("kind")
+            if actor is None or actor == human:
+                continue
+            if kind == RUN_START:
+                open_runs.pop(actor, None)
+                continue
+            if kind != BLOCK_CLASSIFIED:
+                continue
+            reason = _block_reason(event, timeline, index, task_by_id.get(task_id), index == blocks[-1])
+            category = classify_block(reason, _text(event.get("body")).strip() or None)
+            day = day_of(parse_time(event["created_at"]))
+            run = open_runs.get(actor)
+            if run is None:
+                run = {"task_id": task_id, "actor": actor, "day": day, "categories": [], "workbench": []}
+                open_runs[actor] = run
+                runs.append(run)
+            run["categories"].append((day, category, reason is not None))
+            run["workbench"].append((day, _text(event.get("body")).strip()))
+    for run in runs:
+        policy_days = [day for day, category, _ in run["categories"] if category == TEST_POLICY]
+        known = [category for _, category, _ in run["categories"] if category is not None]
+        if policy_days:
+            run["category"], run["day"] = TEST_POLICY, policy_days[0]
+        elif known:
+            run["category"] = OUTAGE if OUTAGE in known else PRODUCT_ASSERTION if PRODUCT_ASSERTION in known else known[0]
+        else:
+            run["category"] = None
+        run["reason_known"] = any(has_reason for _, _, has_reason in run["categories"])
+    return runs
+
+
+def _unclassified_blocks(events: Iterable[dict[str, Any]], human: str | None) -> dict[str, int]:
+    """Agent moves to blocked that have no agent_block_classified event within the same write."""
+    counts: dict[str, int] = {}
+    for timeline in _ordered(events).values():
+        classified = [parse_time(event["created_at"]) for event in timeline if event.get("kind") == BLOCK_CLASSIFIED]
+        for event in timeline:
+            changes = _json(event.get("body")) if event.get("kind") == "updated" else None
+            if (not isinstance(changes, dict) or changes.get("status") != "blocked" or event.get("actor") in (None, human)):
+                continue
+            moment = parse_time(event["created_at"])
+            if not any(abs((moment - other).total_seconds()) <= SAME_WRITE_SECONDS for other in classified):
+                counts[day_of(moment)] = counts.get(day_of(moment), 0) + 1
+    return counts
+
+
+def policy_block_rows(tasks: Iterable[dict[str, Any]], events: Iterable[dict[str, Any]], human: str | None,
+                      synced_through: datetime | None, now: datetime, days: list[str]) -> list[dict[str, Any]]:
+    events = list(events)
+    runs = blocked_runs(tasks, events, human)
+    unclassified = _unclassified_blocks(events, human)
+    first = datetime.fromisoformat(days[0]).date() - timedelta(days=POLICY_WINDOW_DAYS - 1)
+    span = [(first + timedelta(days=n)).isoformat() for n in range((datetime.fromisoformat(days[-1]).date() - first).days + 1)]
+    empty = {"blocked_runs": 0, TEST_POLICY: 0, OUTAGE: 0, PRODUCT_ASSERTION: 0, "other": 0, "unclassified": 0,
+             "reason_known": 0, "bench_229_blocked": 0, "bench_229_observed": 0, "retries_deduplicated": 0,
+             "reclassified_out": 0, "reclassified_in": 0}
+    tally = {day: dict(empty) for day in span}
+    for run in runs:
+        for day, category in run["workbench"]:
+            if day in tally:
+                tally[day]["bench_229_observed"] += 1
+                tally[day]["bench_229_blocked"] += category == TEST_POLICY
+        counts = tally.get(run["day"])
+        if counts is None:
+            continue
+        counts["blocked_runs"] += 1
+        counts[run["category"] or "unclassified"] += 1
+        counts["reason_known"] += run["reason_known"]
+        flagged = sum(category == TEST_POLICY for _, category in run["workbench"])
+        if run["category"] == TEST_POLICY:
+            counts["retries_deduplicated"] += max(flagged - 1, 0)
+            counts["reclassified_in"] += flagged == 0
+        else:
+            counts["reclassified_out"] += flagged
+    for day, count in unclassified.items():
+        if day in tally:
+            tally[day]["blocked_runs"] += count
+            tally[day]["unclassified"] += count
+    daily: dict[str, float | None] = {}
+    details: dict[str, dict[str, Any]] = {}
+    for day in span:
+        starts = datetime.fromisoformat(day).replace(tzinfo=timezone.utc)
+        ends = starts + DAY
+        counts = tally[day]
+        if day < POLICY_INSTRUMENTED_SINCE:
+            evidence = "before the classifier went live"
+        elif synced_through is None or synced_through <= starts:
+            evidence = "no successful Workbench sync covers this day"
+        elif counts["blocked_runs"] and counts["unclassified"] == counts["blocked_runs"]:
+            evidence = "blocks seen but none classified"
+        else:
+            evidence = None
+        partial = synced_through is not None and synced_through < ends and evidence is None
+        daily[day] = None if evidence else counts[TEST_POLICY]
+        details[day] = {**counts, "evidence": "ok" if evidence is None else "unknown: " + evidence,
+                        "partial_day": partial, "synced_through": None if synced_through is None else
+                        synced_through.isoformat().replace("+00:00", "Z"),
+                        "coverage_pct": None if not counts["blocked_runs"] else
+                        round(100 * (counts["blocked_runs"] - counts["unclassified"]) / counts["blocked_runs"], 1)}
+    rows = []
+    for day in days:
+        detail = details[day]
+        rows.append(_row(day, POLICY_BLOCKS, daily[day], {**detail, "rule": POLICY_RULE}))
+        window = span[span.index(day) - POLICY_WINDOW_DAYS + 1: span.index(day) + 1]
+        known = [daily[d] for d in window if daily[d] is not None]
+        keys = ("bench_229_blocked", "bench_229_observed", TEST_POLICY, "retries_deduplicated", "reclassified_out",
+                "reclassified_in")
+        bench = {key: sum(tally[d][key] for d in window) for key in keys}
+        bench["parity_ok"] = bench["bench_229_blocked"] == (bench[TEST_POLICY] + bench["retries_deduplicated"]
+                                                            + bench["reclassified_out"] - bench["reclassified_in"])
+        rows.append(_row(day, POLICY_BLOCKS_7D, sum(known) if len(known) == len(window) else None,
+                         {"known_days": len(known), "days": len(window), "known_sum": sum(known),
+                          "from": window[0], "to": window[-1], **bench, "rule": POLICY_7D_RULE}))
+        coverage = detail["coverage_pct"] if detail["evidence"] == "ok" or detail["evidence"].endswith("classified") else None
+        rows.append(_row(day, POLICY_COVERAGE, coverage,
+                         {key: detail[key] for key in ("blocked_runs", "unclassified", "reason_known", "evidence")}
+                         | {"rule": POLICY_COVERAGE_RULE}))
     return rows

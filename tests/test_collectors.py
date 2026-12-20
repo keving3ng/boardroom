@@ -237,7 +237,25 @@ class SourceJobsTest(unittest.TestCase):
         job = collectors.workbench_feed_job(None, 3600)
         collectors.register(self.db, [job], NOW)
         collectors.run_job(self.db, self.lock, job, Clock())
-        self.assertEqual(collectors.list_metrics(self.db), [okr_rules.AUTH_COVERAGE])
+        self.assertNotIn(okr_rules.AGENT_COMPLETION, collectors.list_metrics(self.db))
+        self.assertIn(okr_rules.POLICY_BLOCKS, collectors.list_metrics(self.db))
+
+    def test_the_feed_job_counts_test_policy_blocks_only_on_days_a_sync_covers(self):
+        block = datetime(2026, 12, 19, 10, tzinfo=timezone.utc).timestamp()
+        self.put("task_events", {"id": 20, "task_id": 2, "kind": "claim", "actor": "agent", "created_at": block - 60})
+        self.put("task_events", {"id": 21, "task_id": 2, "kind": "agent_block_classified", "actor": "agent",
+                                 "body": "test_policy", "created_at": block})
+        job = collectors.workbench_feed_job("human", 3600)
+        collectors.register(self.db, [job], NOW)
+        collectors.run_job(self.db, self.lock, job, Clock())
+        before = {v["day"]: v["value"] for v in collectors.list_metric_values(self.db, okr_rules.POLICY_BLOCKS)}
+        self.assertIsNone(before["2026-12-19"])
+        self.db.execute("INSERT INTO sync_runs (started_at, finished_at, status) VALUES (?, ?, 'ok')",
+                        ("2026-12-19T12:00:00Z", "2026-12-19T12:00:05Z"))
+        collectors.run_job(self.db, self.lock, job, Clock())
+        after = {v["day"]: v for v in collectors.list_metric_values(self.db, okr_rules.POLICY_BLOCKS)}
+        self.assertEqual((after["2026-12-19"]["value"], after["2026-12-18"]["value"]), (1.0, None))
+        self.assertTrue(after["2026-12-19"]["detail"]["partial_day"])
 
     def test_the_restart_job_reads_the_controller_log(self):
         lines = [

@@ -46,7 +46,8 @@ RESTARTS = "restarts"
 JOB_METRICS = {
     GITHUB_ACTIONS: (okr_rules.PICKUP_P50, okr_rules.PICKUP_P90, okr_rules.PEAK_QUEUE_P90, okr_rules.RUNNER_SUCCESS,
                      okr_rules.MINUTES_SHARE, okr_rules.CI_PER_PR_MEDIAN, okr_rules.CI_PER_PR_P90),
-    WORKBENCH_FEED: (okr_rules.AGENT_COMPLETION, okr_rules.AUTH_COVERAGE),
+    WORKBENCH_FEED: (okr_rules.AGENT_COMPLETION, okr_rules.AUTH_COVERAGE, okr_rules.POLICY_BLOCKS,
+                     okr_rules.POLICY_BLOCKS_7D, okr_rules.POLICY_COVERAGE),
     RESTARTS: (okr_rules.RECOVERY_MEAN,),
 }
 
@@ -382,14 +383,24 @@ def _feed(connection: sqlite3.Connection, resource: str) -> list[dict[str, Any]]
     return [json.loads(row[0]) for row in rows]
 
 
+def synced_through(connection: sqlite3.Connection) -> datetime | None:
+    """Start of the last successful Workbench sync: every record changed before it is in Boardroom."""
+    try:
+        row = connection.execute("SELECT MAX(started_at) FROM sync_runs WHERE status = 'ok'").fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return okr_rules.parse_time(row[0]) if row else None
+
+
 def workbench_feed_job(human: str | None, interval: float) -> Job:
     def collect(now: datetime, read: Read) -> list[dict[str, Any]]:
         days = okr_rules.window_days(now, FEED_WINDOW_DAYS)
         rows = okr_rules.auth_coverage_rows(read(lambda db: _feed(db, "auth_daily")), days)
+        tasks = read(lambda db: _feed(db, "tasks"))
+        events = read(lambda db: _feed(db, "task_events"))
         if human:
-            tasks = read(lambda db: _feed(db, "tasks"))
-            events = read(lambda db: _feed(db, "task_events"))
             rows += okr_rules.completion_rows(tasks, events, human, now, days)
+        rows += okr_rules.policy_block_rows(tasks, events, human, read(synced_through), now, days)
         return rows
 
     return Job(WORKBENCH_FEED, interval, collect)

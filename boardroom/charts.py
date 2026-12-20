@@ -28,6 +28,9 @@ SERIES = {
     okr_rules.AGENT_COMPLETION: ("Agent tasks completed cleanly", "%", HIGHER),
     okr_rules.AUTH_COVERAGE: ("Authenticated Workbench API requests", "%", HIGHER),
     okr_rules.RECOVERY_MEAN: ("Time to recover after a restart, mean", "s", LOWER),
+    okr_rules.POLICY_BLOCKS: ("Agent runs blocked by test policy, daily", "runs", LOWER),
+    okr_rules.POLICY_BLOCKS_7D: ("Agent runs blocked by test policy, last 7 days", "runs", LOWER),
+    okr_rules.POLICY_COVERAGE: ("Test-policy blocks measured (coverage)", "%", HIGHER),
 }
 
 

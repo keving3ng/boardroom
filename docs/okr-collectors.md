@@ -13,6 +13,8 @@ Boardroom runs the platform OKR collectors itself, on a schedule, in place of th
 | | | `ci_minutes_per_pr_median`, `ci_minutes_per_pr_p90` | CI time per PR, push to green | 7 days |
 | `workbench_feed` | Synced Workbench records (`tasks`, `task_events`, `auth_daily`) | `agent_clean_completion_pct` | Agent task completion rate (no retry, no manual fix) | 30 days |
 | | | `auth_coverage_pct` | Share of authenticated Workbench API requests | 30 days |
+| | | `test_policy_blocked_runs`, `test_policy_blocked_runs_7d` | Agent runs blocked by test policy, daily and seven-day sum (BENCH-229) | 30 days |
+| | | `test_policy_block_coverage_pct` | Share of blocked agent runs Boardroom could classify | 30 days |
 | `restarts` | `POST /restarts` and the controller log | `recovery_seconds_mean` | Time to recover after a runner or controller restart | 30 days |
 
 Each value carries a `detail` object with the counts behind it and the rule text. The rules are in `boardroom/okr_rules.py`; the ones Workbench already computed keep the rules and results they had there (the tests in `tests/test_okr_rules.py` are ported from Workbench's). Cost per merged PR is not collected (deferred).
@@ -45,6 +47,6 @@ To show a series on an OKR, create the OKR with `"metric": "<series>"`; every ru
 
 The design doc for this work lives in Workbench and was not available here, so these input formats are assumptions; adjust the readers if the real sources differ.
 
-- Workbench feed: a sync resource `auth_daily` with one item per UTC day, `{"id": "2026-12-18", "updated_at": ..., "day": "2026-12-18", "authenticated": 30, "unauthenticated": 10}`. `tasks` items carry `status` and `completed_at`; `task_events` items carry `task_id`, `kind`, `actor` and `created_at`. Times may be ISO-8601 or Unix seconds.
+- Workbench feed: a sync resource `auth_daily` with one item per UTC day, `{"id": "2026-12-18", "updated_at": ..., "day": "2026-12-18", "authenticated": 30, "unauthenticated": 10}`. `tasks` items carry `status` and `completed_at`; `task_events` items carry `task_id`, `kind`, `actor`, `created_at` and `body` (the test-policy series read `body`; see [test-policy-blocks.md](test-policy-blocks.md)). Times may be ISO-8601 or Unix seconds.
 - Controller log: one JSON object per line, `{"ts": <ISO-8601 or Unix seconds>, "service": "runner-3", "event": "restart" | "ready", "detail": "host boot"}`. A `restart` opens a restart for its service and the next `ready` for the same service closes it. Other lines are ignored.
 - `POST /restarts` (needs `boardroom_write`) with `service`, `started_at`, `start_event`, and optionally `ready_at` and `end_event`. Posting the same `service` and `started_at` again with `ready_at` completes it.

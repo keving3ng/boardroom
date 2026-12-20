@@ -26,7 +26,7 @@ Every route except the health checks and the `/okr` page shell needs `Authorizat
 
 Boardroom pulls changed records from Workbench on a schedule; Workbench never writes into Boardroom. See [docs/workbench-sync.md](docs/workbench-sync.md).
 
-Scheduled collector jobs compute the platform OKRs (runner pickup and peak queue time, runner success rate, Actions minutes share, CI time per PR, agent completion rate, auth coverage, time to recover) as daily series, each with a heartbeat and a missed-run alert. See [docs/okr-collectors.md](docs/okr-collectors.md).
+Scheduled collector jobs compute the platform OKRs (runner pickup and peak queue time, runner success rate, Actions minutes share, CI time per PR, agent completion rate, auth coverage, time to recover) as daily series, each with a heartbeat and a missed-run alert. See [docs/okr-collectors.md](docs/okr-collectors.md). Agent runs blocked by test policy (carried over from Workbench) are described in [docs/test-policy-blocks.md](docs/test-policy-blocks.md).
 
 ## Participants and tokens
 
