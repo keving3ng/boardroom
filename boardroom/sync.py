@@ -93,12 +93,12 @@ def record(connection: sqlite3.Connection, resource: str, record_id: str) -> dic
 
 
 def queue_ask_resolved(connection: sqlite3.Connection, ask_id: str, resolution: str, resolved_by: str | None = None) -> int:
+    """Put the event in the outbox. The caller owns the transaction, so it is saved with the decision or not at all."""
     payload = {"ask_id": ask_id, "resolution": resolution, "resolved_by": resolved_by, "resolved_at": utc_now()}
     cursor = connection.execute(
         "INSERT INTO workbench_outbox (kind, payload, created_at) VALUES (?, ?, ?)",
         (ASK_RESOLVED, json.dumps(payload), payload["resolved_at"]),
     )
-    connection.commit()
     return int(cursor.lastrowid)
 
 

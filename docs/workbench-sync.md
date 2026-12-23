@@ -38,7 +38,7 @@ POST /api/v1/events
 - Each resource keeps a cursor `(updated_at, last_id)` in `sync_cursors`. Records land in `workbench_records` keyed by `(resource, id)`; a newer version replaces an older one.
 - Each page's records and the cursor advance commit in one transaction, so a crash re-fetches a page rather than skipping it.
 - One failing resource does not stop the others; each run is logged in `sync_runs`.
-- `queue_ask_resolved` puts an event in `workbench_outbox`; every run posts pending events and keeps failed ones for the next run.
+- `queue_ask_resolved` puts an event in `workbench_outbox`, in the same transaction as the decision; every run posts pending events and keeps failed ones for the next run.
 - Workbench requests run without holding the database lock, so a slow Workbench never stalls the Boardroom API; the lock is taken only to read a cursor and to store a page.
 - A decision made in Telegram queues an `ask_resolved` event when the ask has a `workbench_ask_id`. `POST /asks/{ask_id}/resolve` queues nothing: it answers 409.
 - `GET /sync/status` shows the cursors, the last run and how many events are waiting to be sent. `GET /workbench/{resource}` lists synced records. Both need a Boardroom token.

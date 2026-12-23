@@ -167,7 +167,9 @@ def press(
     approver_id: str | None,
     approver_name: str,
 ) -> dict[str, Any]:
-    """Record one button press. Returns the outcome and, when it resolved the ask, the ask.
+    """Record one button press and queue its Workbench update. Returns the outcome and the ask.
+
+    The caller owns the transaction, so the decision and the queued update are saved together.
 
     Outcomes: "resolved" (the approver pressed an open ask), "not_approver" (anyone else; nothing
     changes), "already_resolved" (the approver pressed an ask that was already decided).
@@ -176,20 +178,19 @@ def press(
         raise InvalidInput("action must be approve or reject")
     get_ask(connection, ask_id)
     now = utc_now()
-    with connection:
-        if not approver_id or telegram_user_id != approver_id:
-            outcome = "not_approver"
-        else:
-            cursor = connection.execute(
-                "UPDATE asks SET status = ?, resolved_at = ?, resolved_by = ?, resolved_telegram_id = ? "
-                "WHERE id = ? AND status = ?",
-                (ACTIONS[action], now, approver_name, telegram_user_id, ask_id, OPEN),
-            )
-            outcome = "resolved" if cursor.rowcount == 1 else "already_resolved"
-        connection.execute(
-            "INSERT INTO ask_presses (ask_id, telegram_user_id, action, outcome, pressed_at) VALUES (?, ?, ?, ?, ?)",
-            (ask_id, telegram_user_id, action, outcome, now),
+    if not approver_id or telegram_user_id != approver_id:
+        outcome = "not_approver"
+    else:
+        cursor = connection.execute(
+            "UPDATE asks SET status = ?, resolved_at = ?, resolved_by = ?, resolved_telegram_id = ? "
+            "WHERE id = ? AND status = ?",
+            (ACTIONS[action], now, approver_name, telegram_user_id, ask_id, OPEN),
         )
+        outcome = "resolved" if cursor.rowcount == 1 else "already_resolved"
+    connection.execute(
+        "INSERT INTO ask_presses (ask_id, telegram_user_id, action, outcome, pressed_at) VALUES (?, ?, ?, ?, ?)",
+        (ask_id, telegram_user_id, action, outcome, now),
+    )
     ask = get_ask(connection, ask_id)
     if outcome == "resolved" and ask["workbench_ask_id"]:
         sync.queue_ask_resolved(connection, ask["workbench_ask_id"], ask["status"], approver_name)

@@ -5,6 +5,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from unittest import mock
 
 from boardroom import asks, sync, telegram, tokens
 from boardroom.server import build_server
@@ -23,6 +24,7 @@ class FakeBotApi:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.updates: list[dict[str, Any]] = []
         self.fail: set[str] = set()
+        self.fail_status = 400
         self.deleted_threads: set[int] = set()
         self.deleted_messages: set[int] = set()
         self.next_thread = 77
@@ -39,7 +41,7 @@ class FakeBotApi:
                 with api.lock:
                     api.calls.append((method, params))
                     if method in api.fail:
-                        return self.reply(400, {"ok": False, "description": "Bad Request: not enough rights"})
+                        return self.reply(api.fail_status, {"ok": False, "description": "Bad Request: not enough rights"})
                     if params.get("message_thread_id") in api.deleted_threads:
                         return self.reply(400, {"ok": False, "description": "Bad Request: message thread not found"})
                     if params.get("message_id") in api.deleted_messages:
@@ -119,6 +121,102 @@ class TelegramServerCase(ServerCase):
         status, ask = self.post("/asks", {"question": "Ship the Boardroom bot?", **fields})
         self.assertEqual(status, 201)
         return ask
+
+
+class SimulatedCrash(BaseException):
+    """Stands for the process stopping: no handler in Boardroom may catch it."""
+
+
+class CrashDuringPressTest(TelegramServerCase):
+    def setUp(self) -> None:
+        super().setUp()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.database = os.path.join(directory.name, "boardroom.sqlite3")
+
+    def test_crash_before_the_workbench_update_is_queued_does_not_lose_it(self) -> None:
+        first = build_server(self.database, 0, self.environ)
+        first.telegram_bot.post_pending()
+        ask = asks.create_ask(first.connection, {"question": "Ship?", "workbench_ask_id": "ASK-42"}, "bullpen")
+        first.telegram_bot.run_once(0)
+        self.api.press(ask["id"], "approve", KEVIN)
+        with mock.patch.object(sync, "queue_ask_resolved", side_effect=SimulatedCrash):
+            with self.assertRaises(SimulatedCrash):
+                first.telegram_bot.run_once(0)
+        first.server_close()
+        first.connection.close()
+
+        second = build_server(self.database, 0, self.environ)
+        self.addCleanup(second.connection.close)
+        self.addCleanup(second.server_close)
+        second.telegram_bot.run_once(0)
+        second.telegram_bot.run_once(0)
+
+        self.assertEqual(asks.get_ask(second.connection, ask["id"])["status"], "approved")
+        queued = [json.loads(row[0]) for row in second.connection.execute("SELECT payload FROM workbench_outbox")]
+        self.assertEqual([(event["ask_id"], event["resolution"]) for event in queued], [("ASK-42", "approved")])
+
+
+class SummaryEditRetryTest(TelegramServerCase):
+    """A summary edit that keeps failing is spaced out, and given up when Telegram keeps refusing it."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.now = 1_000_000.0
+        self.reported: list[str] = []
+        self.watch(self.bot)
+        self.asked = [self.ask(question="First?"), self.ask(question="Second?")]
+        self.bot.run_once(0)
+        self.api.fail.add("editMessageText")
+        self.api.press(self.asked[0]["id"], "approve", KEVIN)
+        self.bot.run_once(0)
+
+    def watch(self, bot: telegram.Bot) -> None:
+        bot.clock = lambda: self.now
+        bot.report = self.reported.append
+
+    def run_rounds(self, count: int, seconds_apart: float) -> None:
+        for _ in range(count):
+            self.bot.post_pending()
+            self.now += seconds_apart
+
+    def edits(self) -> list[dict[str, Any]]:
+        return self.api.called("editMessageText")
+
+    def test_refused_edit_stops_after_a_fixed_number_of_attempts_and_is_reported_once(self) -> None:
+        self.run_rounds(30, seconds_apart=3600)
+        self.assertEqual(len(self.edits()), 5)
+        self.assertEqual(len(self.reported), 1)
+        self.assertIn("not enough rights", self.reported[0])
+
+        self.api.fail.clear()
+        self.api.press(self.asked[1]["id"], "reject", KEVIN)
+        self.bot.run_once(0)
+        self.bot.run_once(0)
+        self.assertIn("0 open, 1 approved, 1 rejected", self.edits()[-1]["text"])
+
+    def test_retries_wait_longer_after_each_failure_and_a_restart_keeps_the_count(self) -> None:
+        attempts: list[float] = []
+        for _ in range(200):
+            before = len(self.edits())
+            restarted = telegram.Bot(self.server.connection, self.bot.lock, self.bot.api, CHAT, KEVIN)
+            self.watch(restarted)
+            restarted.post_pending()
+            if len(self.edits()) > before:
+                attempts.append(self.now)
+            self.now += 10
+        waits = [later - earlier for earlier, later in zip(attempts, attempts[1:])]
+        self.assertEqual(waits, [10, 30, 120, 600])
+
+    def test_edit_failing_from_an_outage_is_retried_until_it_works(self) -> None:
+        for status in (429, 503):
+            self.api.fail_status = status
+            self.run_rounds(10, seconds_apart=3600)
+        self.assertEqual(len(self.edits()), 20)
+        self.api.fail.clear()
+        self.run_rounds(3, seconds_apart=3600)
+        self.assertEqual(len(self.edits()), 21)
+        self.assertIn("1 open, 1 approved, 0 rejected", self.edits()[-1]["text"])
 
 
 class FirstStartBacklogTest(TelegramServerCase):
@@ -402,6 +500,20 @@ class AskThroughTelegramTest(TelegramServerCase):
         self.api.press(ask["id"], "approve", KEVIN, chat="-999")
         self.bot.run_once(0)
         self.assertEqual(self.get(f"/asks/{ask['id']}")[1]["status"], "open")
+
+    def test_press_with_an_unusable_ask_id_is_consumed_and_does_not_block_later_presses(self) -> None:
+        ask = self.ask()
+        self.bot.run_once(0)
+        for unusable in ("9" * 30, "\u00b2"):
+            self.api.press(unusable, "approve", KEVIN)
+        self.api.press(ask["id"], "approve", KEVIN)
+        for _ in range(3):
+            try:
+                self.bot.run_once(0)
+            except (OverflowError, ValueError):
+                continue  # the bot thread also carries on with its next round
+        self.assertEqual(self.get(f"/asks/{ask['id']}")[1]["status"], "approved")
+        self.assertEqual(len(self.api.called("answerCallbackQuery")), 3)
 
     def test_second_press_does_not_change_the_decision_and_updates_are_consumed_once(self) -> None:
         ask = self.ask()

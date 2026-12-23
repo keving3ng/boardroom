@@ -17,6 +17,7 @@ import json
 import sqlite3
 import sys
 import threading
+import time
 import unicodedata
 import urllib.error
 import urllib.request
@@ -41,6 +42,12 @@ NOT_MODIFIED = "message is not modified"
 MESSAGE_GONE = "message to edit not found"
 BACKLOG_KEY = "backlog_summary"
 NO_BACKLOG = "none"
+# Telegram refused this edit itself, so asking again rarely helps. A bad token (401, 404) breaks every call, not one edit.
+REFUSED_STATUSES = (400, 403)
+MAX_EDIT_REFUSALS = 5
+# Seconds to wait after the first, second, ... failed edit in a row; the last one repeats.
+EDIT_RETRY_DELAYS = (0, 30, 120, 600)
+MAX_ASK_ID = 2**63 - 1  # the largest id SQLite can hold
 # Three asks with the longest question and detail stay under Telegram's 4096-character limit.
 SUMMARY_ASKS_SHOWN = 3
 SUMMARY_DETAIL_SHOWN = 250
@@ -68,6 +75,10 @@ CREATE TABLE IF NOT EXISTS telegram_state (
 class TelegramError(Exception):
     """A Bot API call failed. The message names the method and status, never the token or URL."""
 
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
 
 class Api(Protocol):
     def call(self, method: str, params: dict[str, Any], timeout: float | None = None) -> Any: ...
@@ -94,7 +105,7 @@ class TelegramClient:
                 body = json.loads(response.read())
         except urllib.error.HTTPError as error:
             description = _description(error)
-            raise TelegramError(f"{method}: HTTP {error.code}{description}") from None
+            raise TelegramError(f"{method}: HTTP {error.code}{description}", error.code) from None
         except (urllib.error.URLError, OSError, ValueError) as error:
             raise TelegramError(f"{method}: {type(error).__name__}") from None
         if not isinstance(body, dict) or not body.get("ok"):
@@ -134,7 +145,10 @@ def set_state(connection: sqlite3.Connection, key: str, value: str) -> None:
 
 
 def backlog_summary(connection: sqlite3.Connection) -> dict[str, Any] | None:
-    """The stored first-start summary (chat_id, message_id, text), or None when there is none."""
+    """The stored first-start summary, or None when there is none.
+
+    It holds chat_id, message_id and text, and retry (see failed_edit_retry) while an edit is failing.
+    """
     stored = get_state(connection, BACKLOG_KEY)
     return None if stored in (None, NO_BACKLOG) else json.loads(stored)
 
@@ -146,6 +160,17 @@ def store_backlog_summary(
     with connection:
         _write_state(connection, BACKLOG_KEY, json.dumps(summary))
         asks.write_posted(connection, ask_ids, summary["chat_id"], thread_id, summary["message_id"])
+
+
+def failed_edit_retry(previous: dict[str, Any] | None, error: TelegramError, now: float) -> dict[str, Any]:
+    """What to remember after a failed edit: failures and refusals in a row, and when to try again."""
+    previous = previous or {"failures": 0, "refusals": 0}
+    delay = EDIT_RETRY_DELAYS[min(previous["failures"], len(EDIT_RETRY_DELAYS) - 1)]
+    return {
+        "failures": previous["failures"] + 1,
+        "refusals": previous["refusals"] + (error.status in REFUSED_STATUSES),
+        "next_at": now + delay,
+    }
 
 
 def topic_thread(connection: sqlite3.Connection, chat_id: str, name: str) -> int | None:
@@ -231,9 +256,9 @@ def parse_callback(data: Any) -> tuple[int, str] | None:
         return None
     prefix, _, rest = data.partition(":")
     ask_id, _, action = rest.partition(":")
-    if prefix != CALLBACK_PREFIX or not ask_id.isdigit() or action not in asks.ACTIONS:
+    if prefix != CALLBACK_PREFIX or not ask_id.isdecimal() or action not in asks.ACTIONS:
         return None
-    return int(ask_id), action
+    return (int(ask_id), action) if int(ask_id) <= MAX_ASK_ID else None
 
 
 class Bot:
@@ -256,6 +281,7 @@ class Bot:
         self.approver_name = approver_name
         self.poll_timeout = poll_timeout
         self.report = report or (lambda line: print(line, file=sys.stderr))
+        self.clock: Callable[[], float] = time.time
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="telegram-bot", daemon=True)
 
@@ -313,12 +339,17 @@ class Bot:
         return len(ask_ids)
 
     def refresh_backlog_summary(self) -> None:
-        """Edit the summary in place when its asks changed. It is never sent again, even if it was deleted."""
+        """Edit the summary in place when its asks changed. It is never sent again, even if it was deleted.
+
+        A failed edit is retried after a growing delay. One that Telegram keeps refusing is reported once and
+        given up; the next decision changes the text, which makes a new edit.
+        """
         summary = self.locked(backlog_summary)
         if summary is None:
             return
         content = summary_message(self.locked(asks.posted_in, summary["chat_id"], summary["message_id"]))
-        if content["text"] == summary["text"]:
+        retry = summary.pop("retry", None)
+        if content["text"] == summary["text"] or (retry is not None and self.clock() < retry["next_at"]):
             return
         try:
             self.api.call(
@@ -326,8 +357,12 @@ class Bot:
             )
         except TelegramError as error:
             if NOT_MODIFIED not in str(error):
-                self.report(f"telegram edit of the backlog summary failed: {error}")
-                if MESSAGE_GONE not in str(error):
+                retry = failed_edit_retry(retry, error, self.clock())
+                given_up = MESSAGE_GONE in str(error) or retry["refusals"] >= MAX_EDIT_REFUSALS
+                if given_up or error.status not in REFUSED_STATUSES:
+                    self.report(f"telegram edit of the backlog summary failed: {error}")
+                if not given_up:
+                    self.locked(set_state, BACKLOG_KEY, json.dumps({**summary, "retry": retry}))
                     return
         self.locked(set_state, BACKLOG_KEY, json.dumps({**summary, "text": content["text"]}))
 
@@ -371,8 +406,16 @@ class Bot:
         return handled
 
     def handle_update(self, connection: sqlite3.Connection, update: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
-        """Record the press and advance the offset in one step; returns the Telegram replies to send."""
-        set_state(connection, "update_offset", str(int(update["update_id"]) + 1))
+        """Record the press and advance the offset in one transaction; returns the Telegram replies to send.
+
+        If Boardroom stops before the commit, nothing is saved and Telegram delivers the press again.
+        """
+        with connection:
+            _write_state(connection, "update_offset", str(int(update["update_id"]) + 1))
+            return self.record_update(connection, update)
+
+    def record_update(self, connection: sqlite3.Connection, update: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+        """Record the press. The caller owns the transaction."""
         query = update.get("callback_query")
         if not isinstance(query, dict):
             return []
