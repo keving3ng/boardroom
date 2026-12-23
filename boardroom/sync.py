@@ -24,6 +24,7 @@ DEFAULT_INTERVAL = 300.0
 PAGE_SIZE = 200
 MAX_PAGES_PER_RUN = 500
 ASK_RESOLVED = "ask_resolved"
+ID_COLLATION = "workbench_id"
 
 SYNC_SCHEMA = """
 CREATE TABLE IF NOT EXISTS workbench_records (
@@ -72,6 +73,8 @@ def utc_now() -> str:
 
 
 def ensure_sync_schema(connection: sqlite3.Connection) -> None:
+    """Create the sync tables and register the id collation; the collation lives on the connection, not in the file."""
+    connection.create_collation(ID_COLLATION, compare_ids)
     connection.executescript(SYNC_SCHEMA)
     connection.commit()
 
@@ -112,22 +115,13 @@ def resolve_ask(connection: sqlite3.Connection, ask_id: str, fields: Any, partic
 
 
 def list_records(connection: sqlite3.Connection, resource: str, limit: int) -> list[dict[str, Any]]:
-    """Newest first: by updated_at, then by id in Workbench order (see id_order), at most limit records.
-
-    SQL can only order the text ids as text, so this loads every record at or after the
-    updated_at of the limit-th newest record (ties included), orders them here and cuts to limit.
-    """
-    oldest_shown = connection.execute(
-        "SELECT updated_at FROM workbench_records WHERE resource = ? ORDER BY updated_at DESC LIMIT 1 OFFSET ?",
-        (resource, limit - 1),
-    ).fetchone()
-    since = "" if oldest_shown is None else oldest_shown[0]
+    """Newest first: by updated_at, then by id in Workbench order (the workbench_id collation)."""
     rows = connection.execute(
-        "SELECT updated_at, id, body FROM workbench_records WHERE resource = ? AND updated_at >= ?",
-        (resource, since),
+        f"SELECT body FROM workbench_records WHERE resource = ? "
+        f"ORDER BY updated_at DESC, id COLLATE {ID_COLLATION} DESC LIMIT ?",
+        (resource, limit),
     ).fetchall()
-    newest_first = sorted(rows, key=lambda row: _order((row[0], row[1])), reverse=True)
-    return [json.loads(row[2]) for row in newest_first[:limit]]
+    return [json.loads(row[0]) for row in rows]
 
 
 def _key(item: dict[str, Any]) -> tuple[str, str]:
@@ -149,6 +143,16 @@ def id_order(record_id: str) -> tuple[int, int, str]:
     if INTEGER_ID.fullmatch(record_id):
         return (0, int(record_id), "")
     return (1, 0, record_id)
+
+
+def compare_ids(left: str, right: str) -> int:
+    """SQLite collation for ids: -1, 0 or 1 by id_order, so SQL orders ids exactly as the sync does."""
+    left_order, right_order = id_order(left), id_order(right)
+    if left_order < right_order:
+        return -1
+    if left_order > right_order:
+        return 1
+    return 0
 
 
 def _order(key: tuple[str, str]) -> tuple[str, tuple[int, int, str]]:
