@@ -195,6 +195,18 @@ class SummaryEditRetryTest(TelegramServerCase):
         self.bot.run_once(0)
         self.assertIn("0 open, 1 approved, 1 rejected", self.edits()[-1]["text"])
 
+    def test_pressing_an_old_button_after_giving_up_brings_back_the_asks_still_open(self) -> None:
+        self.run_rounds(30, seconds_apart=3600)
+        self.api.fail.clear()
+        self.run_rounds(3, seconds_apart=3600)
+        self.assertEqual(len(self.edits()), 5)
+
+        self.api.press(self.asked[0]["id"], "approve", KEVIN)
+        self.bot.run_once(0)
+        self.run_rounds(3, seconds_apart=3600)
+        self.assertEqual(len(self.edits()), 6)
+        self.assertIn("Second?", self.edits()[-1]["text"])
+
     def test_retries_wait_longer_after_each_failure_and_a_restart_keeps_the_count(self) -> None:
         attempts: list[float] = []
         for _ in range(200):

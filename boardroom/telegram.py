@@ -147,7 +147,8 @@ def set_state(connection: sqlite3.Connection, key: str, value: str) -> None:
 def backlog_summary(connection: sqlite3.Connection) -> dict[str, Any] | None:
     """The stored first-start summary, or None when there is none.
 
-    It holds chat_id, message_id and text, and retry (see failed_edit_retry) while an edit is failing.
+    It holds chat_id, message_id and text; retry (see failed_edit_retry) while an edit is failing; and gave_up,
+    which is true after an edit was dropped.
     """
     stored = get_state(connection, BACKLOG_KEY)
     return None if stored in (None, NO_BACKLOG) else json.loads(stored)
@@ -160,6 +161,12 @@ def store_backlog_summary(
     with connection:
         _write_state(connection, BACKLOG_KEY, json.dumps(summary))
         asks.write_posted(connection, ask_ids, summary["chat_id"], thread_id, summary["message_id"])
+
+
+def retry_dropped_edit(connection: sqlite3.Connection, summary: dict[str, Any]) -> None:
+    """Forget the text of a dropped edit, so the next round tries it afresh. The caller owns the transaction."""
+    fresh = {"chat_id": summary["chat_id"], "message_id": summary["message_id"], "text": ""}
+    _write_state(connection, BACKLOG_KEY, json.dumps(fresh))
 
 
 def failed_edit_retry(previous: dict[str, Any] | None, error: TelegramError, now: float) -> dict[str, Any]:
@@ -341,14 +348,15 @@ class Bot:
     def refresh_backlog_summary(self) -> None:
         """Edit the summary in place when its asks changed. It is never sent again, even if it was deleted.
 
-        A failed edit is retried after a growing delay. One that Telegram keeps refusing is reported once and
-        given up; the next decision changes the text, which makes a new edit.
+        A failed edit is retried after a growing delay. Refusals count per message, whatever its text; at the limit
+        the edit is reported once and given up. Any later press on the summary starts afresh.
         """
         summary = self.locked(backlog_summary)
         if summary is None:
             return
         content = summary_message(self.locked(asks.posted_in, summary["chat_id"], summary["message_id"]))
         retry = summary.pop("retry", None)
+        gave_up = False
         if content["text"] == summary["text"] or (retry is not None and self.clock() < retry["next_at"]):
             return
         try:
@@ -358,13 +366,13 @@ class Bot:
         except TelegramError as error:
             if NOT_MODIFIED not in str(error):
                 retry = failed_edit_retry(retry, error, self.clock())
-                given_up = MESSAGE_GONE in str(error) or retry["refusals"] >= MAX_EDIT_REFUSALS
-                if given_up or error.status not in REFUSED_STATUSES:
+                gave_up = MESSAGE_GONE in str(error) or retry["refusals"] >= MAX_EDIT_REFUSALS
+                if gave_up or error.status not in REFUSED_STATUSES:
                     self.report(f"telegram edit of the backlog summary failed: {error}")
-                if not given_up:
+                if not gave_up:
                     self.locked(set_state, BACKLOG_KEY, json.dumps({**summary, "retry": retry}))
                     return
-        self.locked(set_state, BACKLOG_KEY, json.dumps({**summary, "text": content["text"]}))
+        self.locked(set_state, BACKLOG_KEY, json.dumps({**summary, "text": content["text"], "gave_up": gave_up}))
 
     def post_new_asks(self) -> int:
         posted = 0
@@ -438,6 +446,8 @@ class Bot:
         answered = ("answerCallbackQuery", {**answer, "text": text})
         summary = backlog_summary(connection)
         if summary is not None and message.get("message_id") == summary["message_id"]:
+            if summary.get("gave_up"):
+                retry_dropped_edit(connection, summary)
             return [answered]  # the next round edits the summary; it must not become this one ask
         edit = {
             "chat_id": self.chat_id,
