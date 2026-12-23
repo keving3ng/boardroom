@@ -434,6 +434,18 @@ class IdOrderTest(unittest.TestCase):
     def test_boardroom_12_the_limit_keeps_the_numerically_newest_ids(self) -> None:
         self.assertEqual(self.listed_ids([2, 9, 10, 15], "task_events", 2), ["15", "10"])
 
+    def test_boardroom_12_sqlite_orders_ids_in_workbench_order(self) -> None:
+        pull_resource(self.connection, KeysetPages(["2", "15", "BENCH-30", "9", "BENCH-220", "10"]), "task_events")
+
+        rows = self.connection.execute(
+            "SELECT id FROM workbench_records ORDER BY id COLLATE workbench_id"
+        ).fetchall()
+
+        self.assertEqual([row[0] for row in rows], ["2", "9", "10", "15", "BENCH-220", "BENCH-30"])
+
+    def test_listing_returns_at_most_limit_rows_when_the_resource_has_more(self) -> None:
+        self.assertEqual(len(self.listed_ids(list(range(1, 30)), "task_events", 5)), 5)
+
     def test_text_ids_at_one_updated_at_keep_text_order_when_listed(self) -> None:
         self.assertEqual(self.listed_ids(["BENCH-220", "BENCH-30"], "tasks", 10), ["BENCH-30", "BENCH-220"])
 
