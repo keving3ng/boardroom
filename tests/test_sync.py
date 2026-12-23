@@ -257,8 +257,6 @@ class ScheduledSyncTest(unittest.TestCase):
         self.server = build_server(":memory:", 0, environ)
         self.port = self.server.server_address[1]
         self.reader = tokens.mint(self.server.connection, "reader", [tokens.WRITE])["token"]
-        self.writer = tokens.mint(self.server.connection, "chief-of-staff", [tokens.WRITE])["token"]
-        self.approver = tokens.mint(self.server.connection, "bullpen", [tokens.WRITE, tokens.APPROVE])["token"]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def tearDown(self) -> None:
@@ -305,21 +303,6 @@ class ScheduledSyncTest(unittest.TestCase):
         self.assertEqual([task["id"] for task in body["tasks"]], ["T-2", "T-1"])
         self.assertEqual(self.request("/workbench/tasks", token=None)[0], 401)
         self.assertEqual(self.request("/workbench/secrets", token=self.reader)[0], 404)
-
-    def test_resolving_an_ask_needs_approve_and_reaches_workbench_on_the_next_run(self) -> None:
-        body = json.dumps({"resolution": "Ship it"}).encode("utf-8")
-        self.assertEqual(self.request("/asks/ASK-7/resolve", body, self.writer), (403, {"error": "needs boardroom_approve"}))
-        self.assertEqual(self.request("/asks/ASK-7/resolve", b"{}", self.approver)[0], 400)
-
-        status, queued = self.request("/asks/ASK-7/resolve", body, self.approver)
-        self.assertEqual(status, 202)
-        self.assertEqual(queued["resolved_by"], "bullpen")
-
-        self.server.sync_scheduler.start()
-        self.wait_for(lambda: len(self.workbench.events) == 1, self.interval * 2)
-        event = self.workbench.events[0]
-        self.assertEqual((event["type"], event["ask_id"], event["resolved_by"]), ("ask_resolved", "ASK-7", "bullpen"))
-        self.wait_for(lambda: self.status()["outbox_pending"] == 0, self.interval)
 
     def status(self) -> dict[str, Any]:
         status, body = self.request("/sync/status", token=self.reader)

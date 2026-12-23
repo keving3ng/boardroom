@@ -16,7 +16,6 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Protocol
 
-from boardroom.store import InvalidInput
 from boardroom.workbench import RESOURCES, WorkbenchError
 
 INTERVAL_ENV = "BOARDROOM_SYNC_INTERVAL"
@@ -101,17 +100,6 @@ def queue_ask_resolved(connection: sqlite3.Connection, ask_id: str, resolution: 
     )
     connection.commit()
     return int(cursor.lastrowid)
-
-
-def resolve_ask(connection: sqlite3.Connection, ask_id: str, fields: Any, participant: str) -> dict[str, Any]:
-    """Record an ask resolved in Boardroom; the next sync run posts it to Workbench as ask_resolved."""
-    if not isinstance(fields, dict):
-        raise InvalidInput("body must be a JSON object")
-    resolution = fields.get("resolution")
-    if not isinstance(resolution, str) or not resolution.strip():
-        raise InvalidInput("resolution must be a non-empty string")
-    outbox_id = queue_ask_resolved(connection, ask_id, resolution.strip(), participant)
-    return {"ask_id": ask_id, "resolution": resolution.strip(), "resolved_by": participant, "outbox_id": outbox_id}
 
 
 def list_records(connection: sqlite3.Connection, resource: str, limit: int) -> list[dict[str, Any]]:

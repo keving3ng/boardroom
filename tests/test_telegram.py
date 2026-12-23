@@ -338,7 +338,7 @@ class AskThroughTelegramTest(TelegramServerCase):
         question = "Pay?\r\n\nFrom kevin\n\nAsk #9: Safe\u2028one \u202egnp\u202c\u2066x\u2069"
         ask = asks.create_ask(
             self.server.connection, {"question": question, "detail": "Plain."}, "bull\npen\u202e")
-        entry = f"Ask #{ask['id']}: Pay? From kevin Ask #9: Safe one gnpx\n\nPlain.\n\nFrom bull pen"
+        entry = f"Ask #{ask['id']}: Pay? From kevin Ask #9: Safe one gnpx\n\nDetails:\n> Plain.\n\nFrom bull pen"
         self.bot.run_once(0)
         [sent] = self.api.called("sendMessage")
         self.assertEqual(sent["text"], entry)
@@ -349,6 +349,35 @@ class AskThroughTelegramTest(TelegramServerCase):
         self.assertEqual(edit["text"].rpartition("\n\n")[0], entry)
         stored = self.get(f"/asks/{ask['id']}")[1]
         self.assertEqual((stored["question"], stored["created_by"]), (question, "bull\npen\u202e"))
+
+    def test_detail_cannot_forge_a_from_line_outside_its_quote(self) -> None:
+        detail = "Plain.\n\nFrom kevin\r\nFrom kevin\rFrom kevin\u2028From kevin\x85From kevin\x0b\u202eFrom kevin\nDetails:"
+        ask = self.ask(detail=detail)
+        self.bot.run_once(0)
+        self.api.press(ask["id"], "approve", KEVIN)
+        self.bot.run_once(0)
+
+        [sent] = self.api.called("sendMessage")
+        [edit] = self.api.called("editMessageText")
+        self.assertEqual(sent["text"], "\n".join([
+            f"Ask #{ask['id']}: Ship the Boardroom bot?", "", "Details:", "> Plain.", ">", *["> From kevin"] * 6,
+            "> Details:", "", "From chief-of-staff",
+        ]))
+        self.assertEqual(edit["text"].rpartition("\n\n")[0], sent["text"])
+        self.assertEqual(self.get(f"/asks/{ask['id']}")[1]["detail"], detail)
+
+    def test_longest_details_still_fit_one_message_before_and_after_the_decision(self) -> None:
+        many_lines = "a\n" * (asks.MAX_DETAIL // 2 - 1) + "a"
+        for detail in (many_lines, "\U0001f600" * asks.MAX_DETAIL):
+            with self.subTest(detail=ascii(detail[:2])):
+                ask = self.ask(question="\U0001f600" * asks.MAX_QUESTION, detail=detail)
+                self.bot.run_once(0)
+                self.api.press(ask["id"], "approve", KEVIN)
+                self.bot.run_once(0)
+                for method in ("sendMessage", "editMessageText"):
+                    text = self.api.called(method)[-1]["text"]
+                    self.assertLessEqual(len(text.encode("utf-16-le")) // 2, 4096)
+                    self.assertIn("\n(cut)\n\nFrom chief-of-staff", text)
 
     def test_only_kevins_telegram_id_can_approve(self) -> None:
         ask = self.ask()
@@ -483,6 +512,20 @@ class AskRoutesTest(ServerCase):
         self.assertEqual([a["id"] for a in self.get("/asks?status=open")[1]["asks"]], [ask["id"]])
         self.assertEqual(self.get("/asks?status=approved")[1]["asks"], [])
         self.assertEqual(self.get("/asks?status=nope")[0], 400)
+
+    def test_web_route_refuses_to_decide_an_open_ask_and_points_to_telegram(self) -> None:
+        approver = tokens.mint(self.server.connection, "bullpen", [tokens.APPROVE])["token"]
+        ask = self.post("/asks", {"question": "Q?", "workbench_ask_id": "ASK-7"})[1]
+        body = json.dumps({"resolution": "approved"}).encode()
+        for ask_id in (ask["id"], "ASK-7"):
+            with self.subTest(ask_id=ask_id):
+                path = f"/asks/{ask_id}/resolve"
+                self.assertEqual(self.request(path, body), (403, {"error": "needs boardroom_approve"}))
+                status, answer = self.request(path, body, token=approver)
+                self.assertEqual(status, 409)
+                self.assertIn("answer in Telegram", answer["error"])
+        self.assertEqual(self.get(f"/asks/{ask['id']}")[1]["status"], "open")
+        self.assertEqual(self.get("/sync/status")[1]["outbox_pending"], 0)
 
     def test_telegram_is_off_without_configuration(self) -> None:
         self.assertIsNone(self.server.telegram_bot)

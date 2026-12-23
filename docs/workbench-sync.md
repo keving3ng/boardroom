@@ -40,6 +40,6 @@ POST /api/v1/events
 - One failing resource does not stop the others; each run is logged in `sync_runs`.
 - `queue_ask_resolved` puts an event in `workbench_outbox`; every run posts pending events and keeps failed ones for the next run.
 - Workbench requests run without holding the database lock, so a slow Workbench never stalls the Boardroom API; the lock is taken only to read a cursor and to store a page.
-- `POST /asks/{ask_id}/resolve` (needs `boardroom_approve`) queues an `ask_resolved` event with `resolved_by` set to the calling participant.
+- A decision made in Telegram queues an `ask_resolved` event when the ask has a `workbench_ask_id`. `POST /asks/{ask_id}/resolve` queues nothing: it answers 409.
 - `GET /sync/status` shows the cursors, the last run and how many events are waiting to be sent. `GET /workbench/{resource}` lists synced records. Both need a Boardroom token.
 - The Workbench contract above is assumed: the design doc lives in Workbench and was not available here. Adjust `boardroom/workbench.py` if Workbench's read API differs.

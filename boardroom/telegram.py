@@ -44,6 +44,8 @@ NO_BACKLOG = "none"
 # Three asks with the longest question and detail stay under Telegram's 4096-character limit.
 SUMMARY_ASKS_SHOWN = 3
 SUMMARY_DETAIL_SHOWN = 250
+# With the longest question and author, a quoted detail this long stays under the same limit, decision line included.
+QUOTE_UNITS_SHOWN = 3200
 NO_VISIBLE_TEXT = "(no visible text)"
 BLANK_CHARACTERS = "\u115f\u1160\u2800\u3164\uffa0"  # Python calls these printable, but they show as blanks
 LABELS = {asks.APPROVED: "Approved", asks.REJECTED: "Rejected"}
@@ -161,7 +163,7 @@ def forget_topic(connection: sqlite3.Connection, chat_id: str, name: str) -> Non
 def ask_text(ask: dict[str, Any]) -> str:
     parts = [f"Ask #{ask['id']}: {one_line(ask['question'])}"]
     if ask["detail"]:
-        parts.append(ask["detail"])
+        parts.append(f"Details:\n{quoted(ask['detail'])}")
     parts.append(f"From {one_line(ask['created_by'])}")
     return "\n\n".join(parts)
 
@@ -177,12 +179,25 @@ def buttons(ask_id: int) -> dict[str, Any]:
     return {"inline_keyboard": [button_row(ask_id)]}
 
 
+def quoted(text: str) -> str:
+    """Every line of the text behind "> ", so none can pass for the bot's own. A cut is marked outside the quote."""
+    block = "\n".join(f"> {visible_text(line)}".rstrip() for line in text.splitlines())
+    units = block.encode("utf-16-le")  # Telegram counts UTF-16 units, two bytes each
+    if len(units) <= QUOTE_UNITS_SHOWN * 2:
+        return block
+    return units[:QUOTE_UNITS_SHOWN * 2].decode("utf-16-le", errors="ignore").rstrip() + "\n(cut)"
+
+
 def one_line(text: str) -> str:
+    return visible_text(text) or NO_VISIBLE_TEXT
+
+
+def visible_text(text: str) -> str:
     """Text on one line: breaks, control and blank characters become single spaces; bidi controls are dropped."""
     spaced = "".join(
         " " if c.isspace() or c in BLANK_CHARACTERS or unicodedata.category(c) == "Cc" else c for c in text
     )
-    return " ".join("".join(c for c in spaced if c.isprintable()).split()) or NO_VISIBLE_TEXT
+    return " ".join("".join(c for c in spaced if c.isprintable()).split())
 
 
 def summary_entry(ask: dict[str, Any]) -> str:

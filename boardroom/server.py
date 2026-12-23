@@ -20,11 +20,11 @@ DEFAULT_PORT = 8000
 MAX_BODY = 64 * 1024
 OK = 200
 CREATED = 201
-ACCEPTED = 202
 BAD_REQUEST = 400
 UNAUTHORIZED = 401
 FORBIDDEN = 403
 NOT_FOUND = 404
+CONFLICT = 409
 TOO_LARGE = 413
 UNAVAILABLE = 503
 OKR_VALUES_PATH = re.compile(r"^/okrs/(\d{1,18})/values$")
@@ -36,6 +36,7 @@ PAGE_POLICY = (
     "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; "
     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
+DECIDE_IN_TELEGRAM = "asks cannot be decided here; answer in Telegram"
 DEFAULT_LIST_LIMIT = 100
 MAX_LIST_LIMIT = 1000
 
@@ -45,6 +46,11 @@ class BadRequest(Exception):
         super().__init__(error)
         self.status = status
         self.error = error
+
+
+def refuse_web_decision(connection: sqlite3.Connection, body: Any, participant: str) -> None:
+    """Only a Telegram press decides an ask, so this route changes and queues nothing."""
+    raise BadRequest(CONFLICT, DECIDE_IN_TELEGRAM)
 
 
 def make_handler(
@@ -132,11 +138,7 @@ def make_handler(
             elif path == "/process/audit-findings":
                 self.respond(OK, lambda: self.write(process_review.ingest_findings))
             elif ask:
-                ask_id = ask.group(1)
-                self.respond(
-                    ACCEPTED,
-                    lambda: self.write(lambda db, body, who: sync.resolve_ask(db, ask_id, body, who), tokens.APPROVE),
-                )
+                self.respond(CONFLICT, lambda: self.write(refuse_web_decision, tokens.APPROVE))
             else:
                 self.send_json(NOT_FOUND, {"error": "not_found"})
 

@@ -23,7 +23,7 @@ Every route except the health checks and the `/okr` page shell needs `Authorizat
 - `POST /restarts` with `service`, `started_at`, `start_event`, optional `ready_at` and `end_event`: a runner or controller restart, for the time-to-recover OKR.
 - `POST /asks` with `question`, optional `detail`, `topic` (default `Boardroom`) and `workbench_ask_id`; `GET /asks?status=open`, `GET /asks/{id}`: Ask records. The Boardroom Telegram bot posts each ask into its Boardroom topic with Approve and Reject buttons; only the approver's Telegram id can decide. See [docs/telegram-asks.md](docs/telegram-asks.md).
 - `GET /telegram/status`: whether the bot is on, its topics, asks waiting to be posted, last poll and last error.
-- `POST /asks/{ask_id}/resolve` with `resolution`: needs `boardroom_approve`. Queues an `ask_resolved` event that the next sync run posts to Workbench.
+- `POST /asks/{ask_id}/resolve` with `resolution`: needs `boardroom_approve`. Does not decide asks yet: it always answers 409 and changes nothing. Answer in Telegram.
 
 Boardroom pulls changed records from Workbench on a schedule; Workbench never writes into Boardroom. See [docs/workbench-sync.md](docs/workbench-sync.md).
 

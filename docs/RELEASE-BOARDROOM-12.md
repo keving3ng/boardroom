@@ -8,7 +8,7 @@ The live release is a skeleton: `/healthz`, `/readyz` and a database holding one
 
 - Decisions, OKRs with targets and daily values (`/decisions`, `/okrs`, `/okrs/<id>/values`), all behind Boardroom-minted tokens (`/whoami`; foreign tokens are refused).
 - The OKR chart page at `/okr` and its data at `/okr/data`.
-- Scheduled Workbench sync (`/sync/status`, `/workbench/<resource>`) and asks resolved back to Workbench (`/asks`, `/asks/<id>/resolve`). Off unless a Workbench URL is configured.
+- Scheduled Workbench sync (`/sync/status`, `/workbench/<resource>`) and decisions on asks (`/asks`) sent back to Workbench. Off unless a Workbench URL is configured.
 - Scheduled OKR collectors with heartbeats and alerts (`/collectors/status`, `/alerts`, `/metrics`, `/restarts`).
 - The Telegram bot for Boardroom topics and approver presses (`/telegram/status`). Off unless a bot token file is configured. On its first start, asks that already exist go into one summary message, edited in place; only later asks are sent one by one.
 - BOARDROOM-7: process-review series and their baselines (`GET /process/baselines`), and a new write route, `POST /process/audit-findings` (needs `boardroom_write`), which stores Bullpen's audit findings. Boardroom's own fetch of that Bullpen feed is off unless `BOARDROOM_BULLPEN_URL` is set. `BOARDROOM_BULLPEN_TOKEN_FILE` only adds a token to the fetch; it does not turn it on.
@@ -16,6 +16,12 @@ The live release is a skeleton: `/healthz`, `/readyz` and a database holding one
 - BOARDROOM-12: `/workbench/<resource>` lists integer ids by number. A `workbench_id` SQLite collation, registered on the connection, orders them, with the limit applied in SQL. The collation is not stored in the database file.
 
 `Dockerfile` and `keg.json` are unchanged.
+
+## Known limits of asks in this release
+
+- **The web does not decide asks.** `POST /asks/<id>/resolve` answers 409 for every ask, changes nothing and says to answer in Telegram. There is no ask page. The follow-up is the P1 Workbench ticket BOARDROOM-13, "Web decision route for Boardroom asks".
+- **A deleted summary is not sent again.** The asks in the first-start summary never get messages of their own. If someone deletes the summary in Telegram, its open asks cannot be decided anywhere until BOARDROOM-13 is done; create them again to get new messages. Asks created after the first start each have their own message, and only that message decides them; if it is deleted, the same limit applies to that ask.
+- **A second summary can be sent, rarely.** This happens if Telegram delivers the summary but its reply is lost, or if Boardroom stops before recording it.
 
 ## Does the live database hold data?
 
