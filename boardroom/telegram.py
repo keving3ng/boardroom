@@ -4,6 +4,9 @@ Boardroom has its own bot (separate from the Leon and Bullpen bots). It creates 
 in the configured forum group, posts each new ask with Approve and Reject buttons, and long-polls
 for button presses. Only a press from the configured approver's Telegram id resolves an ask.
 
+Asks that already exist when the bot first starts share one summary message, which is edited in place as
+they are decided. Only asks created after that are posted one by one.
+
 Telegram calls never run under the database lock. The bot token is only ever read from a file and
 never appears in a log line, an error message or a repr.
 """
@@ -14,6 +17,7 @@ import json
 import sqlite3
 import sys
 import threading
+import unicodedata
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -33,6 +37,15 @@ DEFAULT_APPROVER_NAME = "kevin"
 DEFAULT_POLL_TIMEOUT = 25
 CALLBACK_PREFIX = "ask"
 TOPIC_GONE = "message thread not found"
+NOT_MODIFIED = "message is not modified"
+MESSAGE_GONE = "message to edit not found"
+BACKLOG_KEY = "backlog_summary"
+NO_BACKLOG = "none"
+# Three asks with the longest question and detail stay under Telegram's 4096-character limit.
+SUMMARY_ASKS_SHOWN = 3
+SUMMARY_DETAIL_SHOWN = 250
+NO_VISIBLE_TEXT = "(no visible text)"
+BLANK_CHARACTERS = "\u115f\u1160\u2800\u3164\uffa0"  # Python calls these printable, but they show as blanks
 LABELS = {asks.APPROVED: "Approved", asks.REJECTED: "Rejected"}
 
 TELEGRAM_SCHEMA = """
@@ -105,13 +118,32 @@ def get_state(connection: sqlite3.Connection, key: str) -> str | None:
     return None if row is None else row[0]
 
 
+def _write_state(connection: sqlite3.Connection, key: str, value: str) -> None:
+    connection.execute(
+        "INSERT INTO telegram_state (key, value) VALUES (?, ?) "
+        "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
+
+
 def set_state(connection: sqlite3.Connection, key: str, value: str) -> None:
     with connection:
-        connection.execute(
-            "INSERT INTO telegram_state (key, value) VALUES (?, ?) "
-            "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            (key, value),
-        )
+        _write_state(connection, key, value)
+
+
+def backlog_summary(connection: sqlite3.Connection) -> dict[str, Any] | None:
+    """The stored first-start summary (chat_id, message_id, text), or None when there is none."""
+    stored = get_state(connection, BACKLOG_KEY)
+    return None if stored in (None, NO_BACKLOG) else json.loads(stored)
+
+
+def store_backlog_summary(
+    connection: sqlite3.Connection, ask_ids: list[int], thread_id: int, summary: dict[str, Any]
+) -> None:
+    """Remember the summary and mark its asks posted in one transaction, so a restart sends neither again."""
+    with connection:
+        _write_state(connection, BACKLOG_KEY, json.dumps(summary))
+        asks.write_posted(connection, ask_ids, summary["chat_id"], thread_id, summary["message_id"])
 
 
 def topic_thread(connection: sqlite3.Connection, chat_id: str, name: str) -> int | None:
@@ -134,13 +166,49 @@ def ask_text(ask: dict[str, Any]) -> str:
     return "\n\n".join(parts)
 
 
+def button_row(ask_id: int, suffix: str = "") -> list[dict[str, str]]:
+    return [
+        {"text": f"Approve{suffix}", "callback_data": f"{CALLBACK_PREFIX}:{ask_id}:approve"},
+        {"text": f"Reject{suffix}", "callback_data": f"{CALLBACK_PREFIX}:{ask_id}:reject"},
+    ]
+
+
 def buttons(ask_id: int) -> dict[str, Any]:
-    return {
-        "inline_keyboard": [[
-            {"text": "Approve", "callback_data": f"{CALLBACK_PREFIX}:{ask_id}:approve"},
-            {"text": "Reject", "callback_data": f"{CALLBACK_PREFIX}:{ask_id}:reject"},
-        ]]
-    }
+    return {"inline_keyboard": [button_row(ask_id)]}
+
+
+def one_line(text: str) -> str:
+    """Text on one line: breaks, control and blank characters become single spaces; bidi controls are dropped."""
+    spaced = "".join(
+        " " if c.isspace() or c in BLANK_CHARACTERS or unicodedata.category(c) == "Cc" else c for c in text
+    )
+    return " ".join("".join(c for c in spaced if c.isprintable()).split()) or NO_VISIBLE_TEXT
+
+
+def summary_entry(ask: dict[str, Any]) -> str:
+    lines = [f"#{ask['id']}: {one_line(ask['question'])}"]
+    if ask["detail"]:
+        detail = one_line(ask["detail"])
+        cut = " (cut)" if len(detail) > SUMMARY_DETAIL_SHOWN else ""
+        lines.append(f"Detail: {detail[:SUMMARY_DETAIL_SHOWN]}{cut}")
+    lines.append(f"From {one_line(ask['created_by'])}")
+    return "\n".join(lines)
+
+
+def summary_message(backlog: list[dict[str, Any]]) -> dict[str, Any]:
+    """Text and buttons of the summary: the counts, then the oldest open asks. Later ones move up as these close."""
+    still_open = [ask for ask in backlog if ask["status"] == asks.OPEN]
+    approved = sum(ask["status"] == asks.APPROVED for ask in backlog)
+    rejected = sum(ask["status"] == asks.REJECTED for ask in backlog)
+    shown = still_open[:SUMMARY_ASKS_SHOWN]
+    parts = [f"Asks from before the bot started: {len(still_open)} open, {approved} approved, {rejected} rejected"]
+    parts.extend(summary_entry(ask) for ask in shown)
+    if len(still_open) > len(shown):
+        parts.append(f"{len(still_open) - len(shown)} more will show here as these are decided.")
+    message: dict[str, Any] = {"text": "\n\n".join(parts)}
+    if shown:
+        message["reply_markup"] = {"inline_keyboard": [button_row(ask["id"], f" #{ask['id']}") for ask in shown]}
+    return message
 
 
 def parse_callback(data: Any) -> tuple[int, str] | None:
@@ -200,6 +268,55 @@ class Bot:
         return self.locked(topic_thread, self.chat_id, name)
 
     def post_pending(self) -> int:
+        if self.locked(get_state, BACKLOG_KEY) is None:
+            return self.post_backlog_summary()
+        self.refresh_backlog_summary()
+        return self.post_new_asks()
+
+    def post_backlog_summary(self) -> int:
+        """First start: every ask already waiting goes into one message. A failed send is retried next round."""
+        backlog = self.locked(asks.unposted)
+        if not backlog:
+            self.locked(set_state, BACKLOG_KEY, NO_BACKLOG)
+            return 0
+        ask_ids = [ask["id"] for ask in backlog]
+        content = summary_message(backlog)
+        try:
+            thread = self.topic(asks.DEFAULT_TOPIC)
+            message = self.api.call(
+                "sendMessage", {"chat_id": self.chat_id, "message_thread_id": thread, **content}
+            )
+            summary = {"chat_id": self.chat_id, "message_id": int(message["message_id"]), "text": content["text"]}
+        except (TelegramError, KeyError, TypeError, ValueError) as error:
+            if TOPIC_GONE in str(error):
+                self.locked(forget_topic, self.chat_id, asks.DEFAULT_TOPIC)
+            for ask_id in ask_ids:
+                self.locked(asks.mark_post_failed, ask_id, str(error))
+            self.report(f"telegram post of the backlog summary failed: {error}")
+            return 0
+        self.locked(store_backlog_summary, ask_ids, thread, summary)
+        return len(ask_ids)
+
+    def refresh_backlog_summary(self) -> None:
+        """Edit the summary in place when its asks changed. It is never sent again, even if it was deleted."""
+        summary = self.locked(backlog_summary)
+        if summary is None:
+            return
+        content = summary_message(self.locked(asks.posted_in, summary["chat_id"], summary["message_id"]))
+        if content["text"] == summary["text"]:
+            return
+        try:
+            self.api.call(
+                "editMessageText", {"chat_id": summary["chat_id"], "message_id": summary["message_id"], **content}
+            )
+        except TelegramError as error:
+            if NOT_MODIFIED not in str(error):
+                self.report(f"telegram edit of the backlog summary failed: {error}")
+                if MESSAGE_GONE not in str(error):
+                    return
+        self.locked(set_state, BACKLOG_KEY, json.dumps({**summary, "text": content["text"]}))
+
+    def post_new_asks(self) -> int:
         posted = 0
         for ask in self.locked(asks.unposted):
             try:
@@ -259,13 +376,17 @@ class Bot:
         if result["outcome"] == "not_approver":
             return [("answerCallbackQuery", {**answer, "text": "Only Kevin can approve asks.", "show_alert": True})]
         label = LABELS[ask["status"]]
+        text = f"Already {label.lower()}." if result["outcome"] == "already_resolved" else f"{label}."
+        answered = ("answerCallbackQuery", {**answer, "text": text})
+        summary = backlog_summary(connection)
+        if summary is not None and message.get("message_id") == summary["message_id"]:
+            return [answered]  # the next round edits the summary; it must not become this one ask
         edit = {
             "chat_id": self.chat_id,
             "message_id": message.get("message_id") or ask["message_id"],
             "text": f"{ask_text(ask)}\n\n{label} by {ask['resolved_by']} at {ask['resolved_at']}",
         }
-        text = f"Already {label.lower()}." if result["outcome"] == "already_resolved" else f"{label}."
-        return [("answerCallbackQuery", {**answer, "text": text}), ("editMessageText", edit)]
+        return [answered, ("editMessageText", edit)]
 
     def run_once(self, poll_timeout: int | None = None) -> None:
         self.post_pending()

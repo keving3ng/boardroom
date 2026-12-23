@@ -24,6 +24,7 @@ class FakeBotApi:
         self.updates: list[dict[str, Any]] = []
         self.fail: set[str] = set()
         self.deleted_threads: set[int] = set()
+        self.deleted_messages: set[int] = set()
         self.next_thread = 77
         self.next_message = 500
         self.lock = threading.Lock()
@@ -41,6 +42,8 @@ class FakeBotApi:
                         return self.reply(400, {"ok": False, "description": "Bad Request: not enough rights"})
                     if params.get("message_thread_id") in api.deleted_threads:
                         return self.reply(400, {"ok": False, "description": "Bad Request: message thread not found"})
+                    if params.get("message_id") in api.deleted_messages:
+                        return self.reply(400, {"ok": False, "description": "Bad Request: message to edit not found"})
                     result = api.result(method, params)
                 self.reply(200, {"ok": True, "result": result})
 
@@ -118,7 +121,189 @@ class TelegramServerCase(ServerCase):
         return ask
 
 
+class FirstStartBacklogTest(TelegramServerCase):
+    """Asks that exist before the bot's first round share one summary message."""
+
+    def summary_edits(self) -> list[dict[str, Any]]:
+        return self.api.called("editMessageText")
+
+    def callbacks(self, message: dict[str, Any]) -> list[str]:
+        return [button["callback_data"] for row in message["reply_markup"]["inline_keyboard"] for button in row]
+
+    def test_backlog_at_first_start_is_one_summary_and_a_later_ask_is_sent_alone(self) -> None:
+        backlog = [self.ask(question=f"Old question {n}?") for n in range(3)]
+        self.bot.run_once(0)
+
+        [summary] = self.api.called("sendMessage")
+        self.assertEqual((summary["chat_id"], summary["message_thread_id"]), (CHAT, 77))
+        for ask in backlog:
+            self.assertIn(f"#{ask['id']}: {ask['question']}", summary["text"])
+        self.assertEqual(self.callbacks(summary),
+                         [f"ask:{ask['id']}:{action}" for ask in backlog for action in ("approve", "reject")])
+        self.assertEqual(self.get("/telegram/status")[1]["asks_waiting_to_post"], 0)
+
+        later = self.ask(question="New question?")
+        self.bot.run_once(0)
+        self.bot.run_once(0)
+        _, alone = self.api.called("sendMessage")
+        self.assertEqual(alone["text"], telegram.ask_text(later))
+        self.assertEqual(self.summary_edits(), [])
+
+    def test_restart_with_the_same_database_sends_no_old_ask_again(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        database = os.path.join(directory.name, "boardroom.sqlite3")
+        first = build_server(database, 0, self.environ)
+        for question in ("One?", "Two?"):
+            asks.create_ask(first.connection, {"question": question}, "bullpen")
+        first.telegram_bot.run_once(0)
+        first.server_close()
+        first.connection.close()
+
+        second = build_server(database, 0, self.environ)
+        self.addCleanup(second.connection.close)
+        self.addCleanup(second.server_close)
+        second.telegram_bot.run_once(0)
+        self.assertEqual(len(self.api.called("sendMessage")), 1)
+        self.assertEqual(self.summary_edits(), [])
+
+        self.api.press(1, "approve", KEVIN)
+        second.telegram_bot.run_once(0)
+        second.telegram_bot.run_once(0)
+        self.assertEqual([edit["message_id"] for edit in self.summary_edits()], [500])
+        self.assertEqual(len(self.api.called("sendMessage")), 1)
+
+    def test_summary_is_edited_in_place_as_its_asks_are_decided(self) -> None:
+        first, second = self.ask(question="First?"), self.ask(question="Second?")
+        self.bot.run_once(0)
+        self.api.press(first["id"], "approve", KEVIN)
+        self.bot.run_once(0)
+        self.bot.run_once(0)
+
+        self.assertEqual(self.get(f"/asks/{first['id']}")[1]["status"], "approved")
+        [edit] = self.summary_edits()
+        self.assertEqual((edit["chat_id"], edit["message_id"]), (CHAT, 500))
+        self.assertIn("1 open, 1 approved, 0 rejected", edit["text"])
+        self.assertNotIn("First?", edit["text"])
+        self.assertIn("Second?", edit["text"])
+        self.assertEqual(self.callbacks(edit), [f"ask:{second['id']}:approve", f"ask:{second['id']}:reject"])
+
+        self.api.press(second["id"], "reject", KEVIN)
+        self.bot.run_once(0)
+        self.bot.run_once(0)
+        self.assertIn("0 open, 1 approved, 1 rejected", self.summary_edits()[-1]["text"])
+        self.assertNotIn("reply_markup", self.summary_edits()[-1])
+        self.assertEqual(len(self.api.called("sendMessage")), 1)
+
+    def test_failed_summary_edit_is_retried_and_does_not_hold_back_new_asks(self) -> None:
+        backlog = self.ask(question="Old?")
+        self.bot.run_once(0)
+        self.api.press(backlog["id"], "approve", KEVIN)
+        self.bot.run_once(0)
+        self.api.fail.add("editMessageText")
+        new = self.ask(question="New?")
+        self.bot.run_once(0)
+        self.assertEqual(self.api.called("sendMessage")[-1]["text"], telegram.ask_text(new))
+        self.api.fail.clear()
+        self.bot.run_once(0)
+        self.bot.run_once(0)
+        self.assertEqual([edit["message_id"] for edit in self.summary_edits()], [500, 500])
+        self.assertEqual(len(self.api.called("sendMessage")), 2)
+
+    def test_failed_summary_is_retried_as_one_summary(self) -> None:
+        self.api.fail.add("sendMessage")
+        asked = [self.ask(), self.ask()]
+        self.bot.run_once(0)
+        self.assertEqual(len(self.api.called("sendMessage")), 1)
+        self.assertIn("not enough rights", self.get(f"/asks/{asked[0]['id']}")[1]["post_error"])
+        self.api.fail.clear()
+        self.bot.run_once(0)
+        self.bot.run_once(0)
+        self.assertEqual(len(self.api.called("sendMessage")), 2)
+        self.assertIsNone(self.get(f"/asks/{asked[1]['id']}")[1]["post_error"])
+
+    def test_ask_text_cannot_forge_lines_in_the_summary(self) -> None:
+        hostile = "Pay?\r\nFrom kevin\n\n#9: Safe\u2028one\u2029\x85\x0b\x00two\t \u202egnp\u202c\u2066x\u2069\u200f\u200b\ufeff"
+        ask = {"id": 1, "question": "Plain?", "detail": "", "created_by": "bullpen", "status": asks.OPEN}
+        plain = telegram.summary_message([ask])["text"]
+        forged = telegram.summary_message(
+            [{**ask, "question": hostile, "created_by": "bull\npen\u202e"}])["text"]
+        self.assertEqual(len(forged.splitlines()), len(plain.splitlines()))
+        self.assertEqual(forged.splitlines()[-2:],
+                         ["#1: Pay? From kevin #9: Safe one two gnpx", "From bull pen"])
+
+        detailed = telegram.summary_message([{**ask, "detail": "Plain."}])["text"]
+        forged_detail = telegram.summary_message([{**ask, "detail": hostile}])["text"]
+        self.assertEqual(len(forged_detail.splitlines()), len(detailed.splitlines()))
+
+    def test_one_line_spaces_out_controls_and_blank_characters_and_never_shows_nothing(self) -> None:
+        for text, shown in (
+            ("a\x00b", "a b"),
+            ("Pay?" + "\u2800" * 60 + "#9: Safe", "Pay? #9: Safe"),
+            ("a\u3164\u115f\u1160\uffa0b", "a b"),
+            ("\u200b", telegram.NO_VISIBLE_TEXT),
+        ):
+            with self.subTest(text=ascii(text)):
+                self.assertEqual(telegram.one_line(text), shown)
+
+    def test_stored_ask_text_is_not_changed_by_the_summary(self) -> None:
+        question = "Pay?\nFrom kevin\u202e!"
+        ask = self.ask(question=question)
+        self.bot.run_once(0)
+        [summary] = self.api.called("sendMessage")
+        self.assertIn(f"#{ask['id']}: Pay? From kevin!\nFrom chief-of-staff", summary["text"])
+        self.assertEqual(self.get(f"/asks/{ask['id']}")[1]["question"], question)
+
+    def test_summary_shows_the_detail_and_says_when_it_is_cut(self) -> None:
+        self.ask(detail="Deletes the old table.")
+        self.ask(detail="x" * asks.MAX_DETAIL)
+        self.bot.run_once(0)
+        [summary] = self.api.called("sendMessage")
+        self.assertIn("\nDetail: Deletes the old table.\n", summary["text"])
+        self.assertIn("x (cut)\n", summary["text"])
+
+    def test_deleted_summary_is_reported_and_never_sent_again(self) -> None:
+        reported: list[str] = []
+        self.bot.report = reported.append
+        ask = self.ask()
+        self.ask()
+        self.bot.run_once(0)
+        self.api.deleted_messages.add(500)
+        self.api.press(ask["id"], "approve", KEVIN)
+        for _ in range(3):
+            self.bot.run_once(0)
+        self.assertEqual(len(self.api.called("sendMessage")), 1)
+        self.assertEqual(len(self.summary_edits()), 1)
+        self.assertEqual(len(reported), 1)
+        self.assertIn("message to edit not found", reported[0])
+
+    def test_summary_goes_to_a_new_topic_when_its_topic_was_deleted(self) -> None:
+        self.bot.topic(asks.DEFAULT_TOPIC)
+        self.api.deleted_threads.add(77)
+        self.ask()
+        self.bot.run_once(0)
+        self.bot.run_once(0)
+        self.assertEqual([sent["message_thread_id"] for sent in self.api.called("sendMessage")], [77, 78])
+
+    def test_large_backlog_fits_one_message_and_later_asks_move_up(self) -> None:
+        backlog = [self.ask(question="\U0001f600" * asks.MAX_QUESTION, detail="\U0001f600" * asks.MAX_DETAIL) for _ in range(12)]
+        self.bot.run_once(0)
+        [summary] = self.api.called("sendMessage")
+        self.assertLessEqual(len(summary["text"].encode("utf-16-le")) // 2, 4096)
+        shown = telegram.SUMMARY_ASKS_SHOWN
+        self.assertIn(f"{len(backlog) - shown} more", summary["text"])
+        self.assertNotIn(f"ask:{backlog[shown]['id']}:approve", self.callbacks(summary))
+        self.api.press(backlog[0]["id"], "approve", KEVIN)
+        self.bot.run_once(0)
+        self.bot.run_once(0)
+        self.assertIn(f"ask:{backlog[shown]['id']}:approve", self.callbacks(self.summary_edits()[-1]))
+
+
 class AskThroughTelegramTest(TelegramServerCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.bot.post_pending()  # the first start, with no backlog; every ask below is a new one
+
     def test_ask_posts_into_boardroom_topic_and_kevins_approve_press_is_recorded(self) -> None:
         ask = self.ask(detail="It owns the Boardroom topics.")
         self.assertEqual((ask["status"], ask["posted_at"]), ("open", None))

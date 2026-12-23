@@ -127,13 +127,29 @@ def unposted(connection: sqlite3.Connection) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
+def posted_in(connection: sqlite3.Connection, chat_id: str, message_id: int) -> list[dict[str, Any]]:
+    """The asks one Telegram message carries, oldest first."""
+    rows = connection.execute(
+        "SELECT * FROM asks WHERE chat_id = ? AND message_id = ? ORDER BY id", (chat_id, message_id)
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def write_posted(
+    connection: sqlite3.Connection, ask_ids: list[int], chat_id: str, thread_id: int, message_id: int
+) -> None:
+    """Mark asks as posted in one message. The caller owns the transaction."""
+    now = utc_now()
+    connection.executemany(
+        "UPDATE asks SET chat_id = ?, message_thread_id = ?, message_id = ?, posted_at = ?, "
+        "post_attempts = post_attempts + 1, post_error = NULL WHERE id = ?",
+        [(chat_id, thread_id, message_id, now, ask_id) for ask_id in ask_ids],
+    )
+
+
 def mark_posted(connection: sqlite3.Connection, ask_id: int, chat_id: str, thread_id: int, message_id: int) -> None:
     with connection:
-        connection.execute(
-            "UPDATE asks SET chat_id = ?, message_thread_id = ?, message_id = ?, posted_at = ?, "
-            "post_attempts = post_attempts + 1, post_error = NULL WHERE id = ?",
-            (chat_id, thread_id, message_id, utc_now(), ask_id),
-        )
+        write_posted(connection, [ask_id], chat_id, thread_id, message_id)
 
 
 def mark_post_failed(connection: sqlite3.Connection, ask_id: int, error: str) -> None:
