@@ -284,8 +284,9 @@ class SourceJobsTest(unittest.TestCase):
 
 
 class EnvironmentTest(unittest.TestCase):
-    def test_only_the_restart_job_runs_without_github_or_workbench(self):
-        self.assertEqual([job.name for job in collectors.jobs_from_environment({}, False)], ["restarts"])
+    def test_only_the_restart_and_process_review_jobs_run_without_github_or_workbench(self):
+        self.assertEqual([job.name for job in collectors.jobs_from_environment({}, False)],
+                         ["restarts", "process_review"])
 
     def test_github_needs_repos_and_a_runner_label(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -296,7 +297,7 @@ class EnvironmentTest(unittest.TestCase):
             environ = {"GITHUB_TOKEN_FILE": str(token), "BOARDROOM_GITHUB_REPOS": "o/a, o/b",
                        "BOARDROOM_RUNNER_LABEL": LABEL}
             names = [job.name for job in collectors.jobs_from_environment(environ, True)]
-        self.assertEqual(names, ["restarts", "github_actions", "workbench_feed"])
+        self.assertEqual(names, ["restarts", "github_actions", "workbench_feed", "process_review"])
 
     def test_the_interval_must_be_positive(self):
         with self.assertRaises(ValueError):
@@ -323,8 +324,8 @@ class CollectorRoutesTest(ServerCase):
         self.assertEqual(self.request("/collectors/status", token=None)[0], 401)
         status, body = self.get("/collectors/status")
         self.assertEqual(status, 200)
-        self.assertEqual([job["job"] for job in body["jobs"]], ["restarts"])
-        self.assertEqual(body["jobs"][0]["metrics"], [okr_rules.RECOVERY_MEAN])
+        self.assertEqual([job["job"] for job in body["jobs"]], ["process_review", "restarts"])
+        self.assertEqual(body["jobs"][1]["metrics"], [okr_rules.RECOVERY_MEAN])
         collectors.run_job(self.server.connection, threading.Lock(), self.server.collector_scheduler.jobs[0])
         self.assertEqual(self.get("/metrics"), (200, {"metrics": [okr_rules.RECOVERY_MEAN]}))
         status, body = self.get(f"/metrics/{okr_rules.RECOVERY_MEAN}")

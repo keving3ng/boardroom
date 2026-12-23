@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from boardroom import github, okr_rules
+from boardroom import github, okr_rules, process_review
 from boardroom.store import InvalidInput
 
 INTERVAL_ENV = "BOARDROOM_COLLECT_INTERVAL"
@@ -49,6 +49,7 @@ JOB_METRICS = {
     WORKBENCH_FEED: (okr_rules.AGENT_COMPLETION, okr_rules.AUTH_COVERAGE, okr_rules.POLICY_BLOCKS,
                      okr_rules.POLICY_BLOCKS_7D, okr_rules.POLICY_COVERAGE),
     RESTARTS: (okr_rules.RECOVERY_MEAN,),
+    process_review.JOB: process_review.METRICS,
 }
 
 COLLECTOR_SCHEMA = """
@@ -426,6 +427,13 @@ def restarts_job(log_path: str | None, interval: float) -> Job:
     return Job(RESTARTS, interval, collect)
 
 
+def process_review_job(human: str | None, interval: float, pull: Callable[[], Any] | None = None) -> Job:
+    def collect(now: datetime, read: Read) -> list[dict[str, Any]]:
+        return process_review.collect(now, read, human, _feed, synced_through, pull)
+
+    return Job(process_review.JOB, interval, collect)
+
+
 def jobs_from_environment(environ: dict[str, str], workbench_on: bool) -> list[Job]:
     interval = float(environ.get(INTERVAL_ENV, DEFAULT_INTERVAL))
     if not interval > 0:
@@ -441,6 +449,8 @@ def jobs_from_environment(environ: dict[str, str], workbench_on: bool) -> list[J
         jobs.append(github_job(client, repos, label, max_runners, interval))
     if workbench_on:
         jobs.append(workbench_feed_job(environ.get(HUMAN_ACTOR_ENV, "").strip() or None, interval))
+    jobs.append(process_review_job(environ.get(HUMAN_ACTOR_ENV, "").strip() or None, interval,
+                                   process_review.pull_from_environment(environ)))
     return jobs
 
 

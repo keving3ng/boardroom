@@ -12,7 +12,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from boardroom import asks, charts, collectors, store, sync, telegram, tokens, workbench
+from boardroom import asks, charts, collectors, process_review, store, sync, telegram, tokens, workbench
 
 DATABASE_ENV = store.DATABASE_ENV
 PORT_ENV = "BOARDROOM_PORT"
@@ -107,6 +107,8 @@ def make_handler(
             elif ask:
                 ask_id = int(ask.group(1))
                 self.respond(OK, lambda: self.read(lambda: locked(asks.get_ask, ask_id)))
+            elif path == "/process/baselines":
+                self.respond(OK, lambda: self.read(lambda: locked(process_review.baselines, charts.SERIES)))
             elif path == "/telegram/status":
                 self.respond(OK, lambda: self.read(lambda: locked(telegram.telegram_status, bot)))
             else:
@@ -127,6 +129,8 @@ def make_handler(
                 self.respond(CREATED, lambda: self.write(asks.create_ask))
             elif path == "/restarts":
                 self.respond(OK, lambda: self.write(collectors.record_restart))
+            elif path == "/process/audit-findings":
+                self.respond(OK, lambda: self.write(process_review.ingest_findings))
             elif ask:
                 ask_id = ask.group(1)
                 self.respond(
@@ -256,6 +260,7 @@ def build_server(database: str, port: int, environ: dict[str, str] | None = None
     connection = store.open_store(database)
     sync.ensure_sync_schema(connection)
     collectors.ensure_collector_schema(connection)
+    process_review.ensure_process_schema(connection)
     asks.ensure_ask_schema(connection)
     telegram.ensure_telegram_schema(connection)
     lock = threading.Lock()
