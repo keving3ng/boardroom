@@ -10,7 +10,8 @@ The live release is a skeleton: `/healthz`, `/readyz` and a database holding one
 - The OKR chart page at `/okr` and its data at `/okr/data`.
 - Scheduled Workbench sync (`/sync/status`, `/workbench/<resource>`) and asks resolved back to Workbench (`/asks`, `/asks/<id>/resolve`). Off unless a Workbench URL is configured.
 - Scheduled OKR collectors with heartbeats and alerts (`/collectors/status`, `/alerts`, `/metrics`, `/restarts`).
-- The Telegram bot for Boardroom topics and approver presses (`/telegram/status`). Off unless a bot token file is configured.
+- The Telegram bot for Boardroom topics and approver presses (`/telegram/status`). Off unless a bot token file is configured. On its first start, asks that already exist go into one summary message, edited in place; only later asks are sent one by one.
+- BOARDROOM-7: process-review series and their baselines (`GET /process/baselines`), and a new write route, `POST /process/audit-findings` (needs `boardroom_write`), which stores Bullpen's audit findings. Boardroom's own fetch of that Bullpen feed is off unless `BOARDROOM_BULLPEN_URL` is set. `BOARDROOM_BULLPEN_TOKEN_FILE` only adds a token to the fetch; it does not turn it on.
 - BOARDROOM-11: integer Workbench ids are compared by number in the sync cursor.
 - BOARDROOM-12: `/workbench/<resource>` lists integer ids by number. A `workbench_id` SQLite collation, registered on the connection, orders them, with the limit applied in SQL. The collation is not stored in the database file.
 
@@ -24,22 +25,19 @@ The live release is a skeleton: `/healthz`, `/readyz` and a database holding one
 
 It migrates the database itself at start, with no manual step. All changes add to the database; nothing is dropped or rewritten:
 
-- New tables: `decisions`, `okrs`, `okr_values`, `participants`, `tokens`, `workbench_records`, `sync_cursors`, `sync_runs`, `workbench_outbox`, `metric_values`, `collector_jobs`, `collector_runs`, `alerts`, `service_restarts`, `asks`, `ask_presses`, `telegram_topics` and `telegram_state`.
+- New tables: `decisions`, `okrs`, `okr_values`, `participants`, `tokens`, `workbench_records`, `sync_cursors`, `sync_runs`, `workbench_outbox`, `metric_values`, `collector_jobs`, `collector_runs`, `alerts`, `service_restarts`, `asks`, `ask_presses`, `telegram_topics`, `telegram_state`, `audit_findings`, `audit_finding_reports`, `audit_finding_evidence` and `audit_intakes`.
 - `schema_info.version` goes from `1` to `4`.
 
 Tested locally: a database built with 7a40010b's `store.py` was opened by this version on 127.0.0.1. `/healthz`, `/readyz` and `/okr` all returned 200, and the version became `4`.
 
-## Backup: needed
+## Backup: not needed
 
-Take a backup of the database file before the deploy. The rollback below depends on it.
+No separate backup is needed before the deploy. The database upgrade has been accepted with its known risk: nothing backs this database up today, and rolling back means starting empty.
 
 Running 7a40010b again on a database this version has opened fails readiness. Its `/readyz` requires version `1`, and its `INSERT OR IGNORE` leaves the `4` in place. Tested locally: `/healthz` returned 200 and `/readyz` returned 503.
 
 ## Rollback
 
-1. Redeploy 7a40010b (commit `605d1ca`).
-2. Restore the database file from the pre-deploy backup.
+Redeploy 7a40010b (commit `605d1ca`) with a new, empty database file.
 
-What is lost: everything written after the deploy, which is minted tokens, decisions, OKRs and their values, synced Workbench records, sync cursors, the outbox, collector history, asks and Telegram state.
-
-Without a backup, the only other way to make 7a40010b ready again is to set `schema_info.version` back to `1` by hand. That is a manual edit of the live database, so it is not the planned route.
+What is lost: everything written after the deploy, which is minted tokens, decisions, OKRs and their values, synced Workbench records, sync cursors, the outbox, collector history, audit findings, asks and Telegram state.
