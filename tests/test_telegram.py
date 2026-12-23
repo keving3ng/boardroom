@@ -23,6 +23,7 @@ class FakeBotApi:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.updates: list[dict[str, Any]] = []
         self.fail: set[str] = set()
+        self.deleted_threads: set[int] = set()
         self.next_thread = 77
         self.next_message = 500
         self.lock = threading.Lock()
@@ -38,6 +39,8 @@ class FakeBotApi:
                     api.calls.append((method, params))
                     if method in api.fail:
                         return self.reply(400, {"ok": False, "description": "Bad Request: not enough rights"})
+                    if params.get("message_thread_id") in api.deleted_threads:
+                        return self.reply(400, {"ok": False, "description": "Bad Request: message thread not found"})
                     result = api.result(method, params)
                 self.reply(200, {"ok": True, "result": result})
 
@@ -183,6 +186,34 @@ class AskThroughTelegramTest(TelegramServerCase):
         self.assertEqual(final["status"], "rejected")
         self.assertEqual([p["outcome"] for p in final["presses"]], ["resolved", "already_resolved"])
         self.assertEqual(self.api.called("getUpdates")[-1]["offset"], 1002)
+
+    def test_press_on_a_decided_ask_whose_message_was_not_updated_shows_the_decision(self) -> None:
+        ask = self.ask()
+        self.bot.run_once(0)
+        self.api.fail.add("editMessageText")
+        self.api.press(ask["id"], "approve", KEVIN)
+        self.bot.run_once(0)
+        self.api.fail.clear()
+        self.api.press(ask["id"], "reject", KEVIN, message_id=499)
+        self.bot.run_once(0)
+
+        self.assertEqual(self.get(f"/asks/{ask['id']}")[1]["status"], "approved")
+        failed, repeated = self.api.called("editMessageText")
+        self.assertEqual(repeated["message_id"], 499)
+        self.assertEqual(repeated["text"], failed["text"])
+        self.assertIn("Approved by kevin", repeated["text"])
+
+    def test_ask_is_posted_in_a_new_topic_after_its_topic_was_deleted(self) -> None:
+        self.ask()
+        self.bot.run_once(0)
+        self.api.deleted_threads.add(77)
+        ask = self.ask(question="Still visible?")
+        self.bot.run_once(0)
+        self.bot.run_once(0)
+
+        posted = self.get(f"/asks/{ask['id']}")[1]
+        self.assertEqual((posted["message_thread_id"], posted["post_error"]), (78, None))
+        self.assertEqual(len(self.api.called("createForumTopic")), 2)
 
     def test_topics_are_created_once_and_named_topics_get_their_own(self) -> None:
         self.ask()

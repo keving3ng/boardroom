@@ -130,7 +130,10 @@ def _number(fields: dict[str, Any], name: str, required: bool = True) -> float |
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value or value in (float("inf"), float("-inf")):
         raise InvalidInput(f"{name} must be a number")
-    return float(value)
+    try:
+        return float(value)
+    except OverflowError:
+        raise InvalidInput(f"{name} is too large") from None
 
 
 def _fields(fields: Any) -> dict[str, Any]:

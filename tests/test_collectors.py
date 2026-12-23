@@ -314,6 +314,13 @@ class CollectorRoutesTest(ServerCase):
         self.assertEqual((status, body["ready_at"]), (200, "2026-12-18T10:00:45+00:00"))
         self.assertEqual(self.post("/restarts", {"service": "bad name", "started_at": 1, "start_event": "x"})[0], 400)
 
+    def test_restart_times_outside_the_calendar_are_refused(self):
+        milliseconds = 1798004488880
+        for started_at in (milliseconds, 10**400, -(10**18)):
+            with self.subTest(started_at=started_at):
+                body = {"service": "runner-1", "start_event": "restart", "started_at": started_at}
+                self.assertEqual(self.post("/restarts", body)[0], 400)
+
     def test_restarts_need_write_access(self):
         reader = tokens.mint(self.server.connection, "approver", [tokens.APPROVE])["token"]
         body = json.dumps({"service": "c", "started_at": 1, "start_event": "x"}).encode()

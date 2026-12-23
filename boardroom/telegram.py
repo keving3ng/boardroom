@@ -32,6 +32,7 @@ DEFAULT_API_URL = "https://api.telegram.org"
 DEFAULT_APPROVER_NAME = "kevin"
 DEFAULT_POLL_TIMEOUT = 25
 CALLBACK_PREFIX = "ask"
+TOPIC_GONE = "message thread not found"
 LABELS = {asks.APPROVED: "Approved", asks.REJECTED: "Rejected"}
 
 TELEGRAM_SCHEMA = """
@@ -118,6 +119,11 @@ def topic_thread(connection: sqlite3.Connection, chat_id: str, name: str) -> int
         "SELECT message_thread_id FROM telegram_topics WHERE chat_id = ? AND name = ?", (chat_id, name)
     ).fetchone()
     return None if row is None else int(row[0])
+
+
+def forget_topic(connection: sqlite3.Connection, chat_id: str, name: str) -> None:
+    with connection:
+        connection.execute("DELETE FROM telegram_topics WHERE chat_id = ? AND name = ?", (chat_id, name))
 
 
 def ask_text(ask: dict[str, Any]) -> str:
@@ -207,6 +213,8 @@ class Bot:
                 self.locked(asks.mark_posted, ask["id"], self.chat_id, thread, int(message["message_id"]))
                 posted += 1
             except (TelegramError, KeyError, TypeError, ValueError) as error:
+                if TOPIC_GONE in str(error):
+                    self.locked(forget_topic, self.chat_id, ask["topic"])
                 self.locked(asks.mark_post_failed, ask["id"], str(error))
                 self.report(f"telegram post of ask {ask['id']} failed: {error}")
         return posted
@@ -251,14 +259,13 @@ class Bot:
         if result["outcome"] == "not_approver":
             return [("answerCallbackQuery", {**answer, "text": "Only Kevin can approve asks.", "show_alert": True})]
         label = LABELS[ask["status"]]
-        if result["outcome"] == "already_resolved":
-            return [("answerCallbackQuery", {**answer, "text": f"Already {label.lower()}."})]
         edit = {
             "chat_id": self.chat_id,
-            "message_id": ask["message_id"] or message.get("message_id"),
+            "message_id": message.get("message_id") or ask["message_id"],
             "text": f"{ask_text(ask)}\n\n{label} by {self.approver_name} at {ask['resolved_at']}",
         }
-        return [("answerCallbackQuery", {**answer, "text": f"{label}."}), ("editMessageText", edit)]
+        text = f"Already {label.lower()}." if result["outcome"] == "already_resolved" else f"{label}."
+        return [("answerCallbackQuery", {**answer, "text": text}), ("editMessageText", edit)]
 
     def run_once(self, poll_timeout: int | None = None) -> None:
         self.post_pending()

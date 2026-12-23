@@ -27,10 +27,10 @@ FORBIDDEN = 403
 NOT_FOUND = 404
 TOO_LARGE = 413
 UNAVAILABLE = 503
-OKR_VALUES_PATH = re.compile(r"^/okrs/(\d+)/values$")
+OKR_VALUES_PATH = re.compile(r"^/okrs/(\d{1,18})/values$")
 WORKBENCH_PATH = re.compile(r"^/workbench/([a-z_]+)$")
 METRIC_PATH = re.compile(r"^/metrics/([a-z][a-z0-9_]{0,63})$")
-ASK_PATH = re.compile(r"^/asks/(\d+)$")
+ASK_PATH = re.compile(r"^/asks/(\d{1,18})$")
 ASK_RESOLVE_PATH = re.compile(r"^/asks/([A-Za-z0-9_.:-]{1,128})/resolve$")
 PAGE_POLICY = (
     "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; "
@@ -180,7 +180,7 @@ def make_handler(
                 raise BadRequest(TOO_LARGE, "body too large")
             try:
                 return json.loads(self.rfile.read(length) or b"null")
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except ValueError:
                 raise BadRequest(BAD_REQUEST, "body must be JSON") from None
 
         def send_json(self, status: int, body: Any) -> None:

@@ -78,6 +78,22 @@ class HealthRoutesTest(ServerCase):
         self.assertEqual(self.post("/nope", {})[0], 404)
 
 
+class OversizedNumberTest(ServerCase):
+    def test_numbers_too_large_to_store_are_refused_with_an_answer(self) -> None:
+        okr = {"objective": "o", "key_result": "k", "target": 1, "target_date": "2026-12-31"}
+        for digits in (400, 5000):
+            with self.subTest(digits=digits):
+                body = json.dumps(okr).replace(": 1,", f": 1{'0' * digits},").encode()
+                self.assertEqual(self.request("/okrs", body)[0], 400)
+
+    def test_ids_too_large_to_exist_are_not_found(self) -> None:
+        huge = "9" * 30
+        for path in (f"/okrs/{huge}/values", f"/asks/{huge}"):
+            with self.subTest(path=path):
+                self.assertEqual(self.get(path)[0], 404)
+        self.assertEqual(self.post(f"/okrs/{huge}/values", {"day": "2026-12-19", "value": 1})[0], 404)
+
+
 class TokenAuthTest(ServerCase):
     DECISION = {"title": "T", "decision": "D"}
 
