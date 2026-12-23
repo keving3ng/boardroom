@@ -64,3 +64,12 @@ The three series that read synced Workbench records are unknown on days after th
 - The agent actor is any non-human actor, as for the completion and test-policy series. The human is `BOARDROOM_HUMAN_ACTOR`.
 - Bullpen's read API answers Boardroom's fetch. If it only serves callers with a Bullpen session, leave `BOARDROOM_BULLPEN_URL` unset and have Bullpen post the view instead.
 - World restarts reach Boardroom through `POST /restarts` or the controller log, with a service name starting `world`.
+
+## Pictures
+
+| | Desktop | Phone |
+| --- | --- | --- |
+| Before: no process-review series on `/okr` | ![Before, desktop](process-okrs/before-desktop.png) | ![Before, phone](process-okrs/before-phone.png) |
+| After, with demo findings | ![After, desktop](process-okrs/after-desktop.png) | ![After, phone](process-okrs/after-phone.png) |
+
+The pictures use made-up demo values, not real measurements.
