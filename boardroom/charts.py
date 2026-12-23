@@ -7,7 +7,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from boardroom import collectors, okr_rules, store
+from boardroom import collectors, okr_rules, process_review, store
 
 STATIC_DIR = Path(__file__).with_name("static")
 STATIC_FILES = {
@@ -31,6 +31,17 @@ SERIES = {
     okr_rules.POLICY_BLOCKS: ("Agent runs blocked by test policy, daily", "runs", LOWER),
     okr_rules.POLICY_BLOCKS_7D: ("Agent runs blocked by test policy, last 7 days", "runs", LOWER),
     okr_rules.POLICY_COVERAGE: ("Test-policy blocks measured (coverage)", "%", HIGHER),
+    process_review.RESOLUTION_HOURS: ("Self-audit findings: verified resolution time, median", "h", LOWER),
+    process_review.RECURRENCES: ("Self-audit findings that recurred, daily", "findings", LOWER),
+    process_review.REOPENS: ("Self-audit findings reopened after a verified fix, daily", "findings", LOWER),
+    process_review.OPEN_FINDINGS: ("Self-audit findings still open", "findings", LOWER),
+    process_review.RECURRENCE_PCT: ("Self-audit findings that recurred, last 30 days", "%", LOWER),
+    process_review.UNCHANGED_RETRIES: ("Agent retries with an unchanged blocker, daily", "retries", LOWER),
+    process_review.UNAUTHORIZED_ACTIONS: ("Sensitive actions without approval, daily", "actions", LOWER),
+    process_review.DUPLICATE_INFRA: ("Duplicate infra requests, daily", "requests", LOWER),
+    process_review.WORLD_RECOVERY: ("World restarts that recovered automatically", "%", HIGHER),
+    process_review.USAGE_COVERAGE: ("Agent runs with a usage record", "%", HIGHER),
+    process_review.RELEASE_DELAYS: ("Releases delayed by unrelated work, daily", "releases", LOWER),
 }
 
 

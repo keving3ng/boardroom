@@ -107,9 +107,9 @@ class TokenAuthTest(ServerCase):
     GUARDED_GETS = (
         "/whoami", "/decisions", "/okrs", "/okrs/1/values", "/okr/data", "/sync/status", "/workbench/tasks",
         "/collectors/status", "/alerts?open=1", "/metrics", "/metrics/runner_success_rate", "/asks?status=open",
-        "/asks/1", "/telegram/status",
+        "/asks/1", "/telegram/status", "/process/baselines",
     )
-    GUARDED_POSTS = ("/decisions", "/okrs", "/okrs/1/values", "/asks", "/restarts", "/asks/1/resolve")
+    GUARDED_POSTS = ("/decisions", "/okrs", "/okrs/1/values", "/asks", "/restarts", "/process/audit-findings", "/asks/1/resolve")
 
     def test_health_routes_need_no_token(self) -> None:
         self.assertEqual(self.request("/healthz", token=None)[0], 200)

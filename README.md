@@ -19,6 +19,7 @@ Every route except the health checks and the `/okr` page shell needs `Authorizat
 - `GET /collectors/status`: each OKR collector job's heartbeat, whether it is overdue, its series and open alerts.
 - `GET /metrics`, `GET /metrics/{metric}`: the daily series the collectors write, with the counts and rule behind each value.
 - `GET /alerts?open=1`: missed-run alerts.
+- `POST /process/audit-findings` with Bullpen's `/api/audit-findings` view (`{"findings": [...]}`): stores finding ids, states, dates and evidence ids (never titles); posting it again changes nothing. `GET /process/baselines`: each process-review series' 30-day baseline, trend and whether a target can be proposed yet. See [docs/process-okrs.md](docs/process-okrs.md).
 - `POST /restarts` with `service`, `started_at`, `start_event`, optional `ready_at` and `end_event`: a runner or controller restart, for the time-to-recover OKR.
 - `POST /asks` with `question`, optional `detail`, `topic` (default `Boardroom`) and `workbench_ask_id`; `GET /asks?status=open`, `GET /asks/{id}`: Ask records. The Boardroom Telegram bot posts each ask into its Boardroom topic with Approve and Reject buttons; only the approver's Telegram id can decide. See [docs/telegram-asks.md](docs/telegram-asks.md).
 - `GET /telegram/status`: whether the bot is on, its topics, asks waiting to be posted, last poll and last error.
@@ -26,7 +27,7 @@ Every route except the health checks and the `/okr` page shell needs `Authorizat
 
 Boardroom pulls changed records from Workbench on a schedule; Workbench never writes into Boardroom. See [docs/workbench-sync.md](docs/workbench-sync.md).
 
-Scheduled collector jobs compute the platform OKRs (runner pickup and peak queue time, runner success rate, Actions minutes share, CI time per PR, agent completion rate, auth coverage, time to recover) as daily series, each with a heartbeat and a missed-run alert. See [docs/okr-collectors.md](docs/okr-collectors.md). Agent runs blocked by test policy (carried over from Workbench) are described in [docs/test-policy-blocks.md](docs/test-policy-blocks.md).
+Scheduled collector jobs compute the platform OKRs (runner pickup and peak queue time, runner success rate, Actions minutes share, CI time per PR, agent completion rate, auth coverage, time to recover) as daily series, each with a heartbeat and a missed-run alert. See [docs/okr-collectors.md](docs/okr-collectors.md). Agent runs blocked by test policy (carried over from Workbench) are described in [docs/test-policy-blocks.md](docs/test-policy-blocks.md). Process-review series (self-audit finding resolution time and recurrence, and six process baselines) are described in [docs/process-okrs.md](docs/process-okrs.md).
 
 ## Participants and tokens
 
