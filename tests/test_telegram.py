@@ -154,7 +154,7 @@ class CrashDuringPressTest(TelegramServerCase):
 
         self.assertEqual(asks.get_ask(second.connection, ask["id"])["status"], "approved")
         queued = [json.loads(row[0]) for row in second.connection.execute("SELECT payload FROM workbench_outbox")]
-        self.assertEqual([(event["ask_id"], event["resolution"]) for event in queued], [("ASK-42", "approved")])
+        self.assertEqual([(event["ask_id"], event["outcome"]) for event in queued], [("ASK-42", "approved")])
 
 
 class SummaryEditRetryTest(TelegramServerCase):
@@ -602,8 +602,17 @@ class AskThroughTelegramTest(TelegramServerCase):
         row = self.server.connection.execute("SELECT kind, payload FROM workbench_outbox").fetchone()
         self.assertEqual(row[0], sync.ASK_RESOLVED)
         payload = json.loads(row[1])
-        self.assertEqual((payload["ask_id"], payload["resolution"], payload["resolved_by"]),
-                         ("ASK-42", "approved", "kevin"))
+        self.assertEqual((payload["ask_id"], payload["version"], payload["outcome"], payload["telegram_user_id"],
+                          payload["resolved_by"]), ("ASK-42", 1, "approved", str(KEVIN), "kevin"))
+
+    def test_a_workbench_ask_version_is_kept_and_sent_with_the_resolution(self) -> None:
+        ask = self.ask(workbench_ask_id="ASK-43", workbench_ask_version=3)
+        self.assertEqual(ask["workbench_ask_version"], 3)
+        self.bot.run_once(0)
+        self.api.press(ask["id"], "reject", KEVIN)
+        self.bot.run_once(0)
+        payload = json.loads(self.server.connection.execute("SELECT payload FROM workbench_outbox").fetchone()[0])
+        self.assertEqual((payload["version"], payload["outcome"]), (3, "rejected"))
 
     def test_bot_thread_posts_and_records_approval(self) -> None:
         self.bot.poll_timeout = 0

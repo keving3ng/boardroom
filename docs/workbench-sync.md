@@ -1,6 +1,6 @@
 # Workbench sync
 
-Boardroom pulls from Workbench on a schedule. Workbench never writes into Boardroom. The only thing Boardroom sends back is an `ask_resolved` event when an ask is resolved in Boardroom.
+Boardroom pulls from Workbench on a schedule. Workbench never writes into Boardroom. The only thing Boardroom sends back is an ask resolution when an ask is decided in Boardroom.
 
 ## Configuration
 
@@ -10,36 +10,50 @@ Boardroom pulls from Workbench on a schedule. Workbench never writes into Boardr
 | `WORKBENCH_TOKEN_FILE` | File holding the bearer token (from the vault). Never logged. | unset |
 | `BOARDROOM_SYNC_INTERVAL` | Seconds between sync runs, at a fixed rate. | `300` |
 
-## What Boardroom expects from Workbench
+## Workbench's contract
 
-Read, one endpoint per resource: `tasks`, `usage`, `task_events`, `run_metrics`, `mcp_calls` (the raw MCP call log), `auth_daily` (daily authenticated and unauthenticated request counts, used by the OKR collectors).
+Source: Workbench `docs/agents.md` and `workbench/routes.py`, `workbench/sync_feed.py` at Workbench commit 1a48280 (release 1ca6c4e). Before BOARDROOM-14 Boardroom called `/api/v1/sync/<resource>` and `/api/v1/events`, which Workbench never served (both 404).
+
+Read, one feed for everything:
 
 ```
-GET /api/v1/sync/<resource>?limit=N[&updated_after=<updated_at>&after_id=<id>]
-Authorization: Bearer <token>
--> 200 {"items": [{"id": ..., "updated_at": "2026-12-19T06:00:00Z", ...}, ...]}
+GET /api/boardroom/sync?limit=N[&cursor=<cursor>]
+Authorization: Bearer <token with boardroom_sync>
+-> 200 {"tasks": [...], "events": [...], "runs": [...], "cursor": "<opaque>", "more": false}
 ```
 
-- Items are ordered by `(updated_at, id)` ascending and only those strictly after the given pair are returned (keyset paging), so records sharing one `updated_at` are never skipped.
-- Id order: integer ids (for example `task_events` id `12493`) compare as numbers, so `9` comes before `10`. Text ids (for example `BENCH-220`) compare as text, so `BENCH-220` comes before `BENCH-30`. Boardroom stores ids and the cursor's `after_id` as text and reads an id made only of digits, with an optional leading `-`, as an integer, so Workbench must not send digit-only text ids that it orders as text. Integer ids sort before text ids if a resource ever mixes them. (BOARDROOM-11: comparing integer ids as text stopped the sync when ids sharing one `updated_at` crossed a digit boundary.)
-- `updated_at` is UTC ISO-8601 in one fixed format so it sorts as text.
-- Every item has an `id` and an `updated_at`. A page with an item missing either is rejected and the cursor stays put.
+- `tasks`: tasks changed after the cursor, by `updated_at` then `id`. `events`: new task events by integer `id` (`dispatch` events are the usage record). `runs`: new agent runs (run metrics) by `recorded_at`, `agent`, `run_key`. Times are Unix seconds.
+- Omit `cursor` on the first pull; store the returned one and send it back next time. An idle pull returns the same cursor. `more` is true when any stream had rows left over; `limit` is 1 to 1000 per stream.
+- Workbench keeps no raw MCP call log and no daily auth counts, so `mcp_calls` and `auth_daily` stay empty in Boardroom.
+
+How Boardroom stores the feed in `workbench_records` (`resource`, `id`, `updated_at`):
+
+| Feed stream | Resource | id | updated_at |
+| --- | --- | --- | --- |
+| `tasks` | `tasks` | task id | `updated_at` |
+| `events` | `task_events` (and `usage` when `kind` is `dispatch`) | event id | `created_at` |
+| `runs` | `run_metrics` | `<agent>:<run_key>` | `recorded_at` |
+
+Times are stored as fixed-format UTC text (`2026-12-19T06:00:00.000000Z`) so they sort as text. Listing orders integer ids by number and text ids as text (BOARDROOM-11/12).
 
 Write back:
 
 ```
-POST /api/v1/events
-{"type": "ask_resolved", "ask_id": ..., "resolution": ..., "resolved_by": ..., "resolved_at": ...}
--> 2xx
+POST /api/boardroom/asks/<workbench_ask_id>/resolve
+Authorization: Bearer <token with boardroom_approve>
+{"version": <workbench_ask_version>, "outcome": "approved" | "rejected", "telegram_user_id": "<approver's Telegram id>"}
+-> 200
 ```
+
+- The version is the Workbench ask's version, given as `workbench_ask_version` when the ask is created in Boardroom (default 1). A stale version is a 409 in Workbench.
+- With a token, Workbench accepts only an approval whose `telegram_user_id` matches its `WORKBENCH_KEVIN_TELEGRAM_ID`; a rejection from a token is refused (403) and stays in the outbox with its error.
 
 ## How it runs
 
-- Each resource keeps a cursor `(updated_at, last_id)` in `sync_cursors`. Records land in `workbench_records` keyed by `(resource, id)`; a newer version replaces an older one.
-- Each page's records and the cursor advance commit in one transaction, so a crash re-fetches a page rather than skipping it.
-- One failing resource does not stop the others; each run is logged in `sync_runs`.
-- `queue_ask_resolved` puts an event in `workbench_outbox`, in the same transaction as the decision; every run posts pending events and keeps failed ones for the next run.
+- The feed cursor lives in `sync_feed`. Records land in `workbench_records` keyed by `(resource, id)`; a newer version replaces an older one, an older one replayed later does not.
+- Each page's records and the returned cursor commit in one transaction, so a crash re-fetches a page rather than skipping it. A page with a record missing its id or time stores nothing and keeps the cursor.
+- A failed pull does not stop the outbox from being sent; each run is logged in `sync_runs`.
+- `queue_ask_resolved` puts a resolution in `workbench_outbox`, in the same transaction as the decision; every run posts pending events and keeps failed ones for the next run.
 - Workbench requests run without holding the database lock, so a slow Workbench never stalls the Boardroom API; the lock is taken only to read a cursor and to store a page.
-- A decision made in Telegram queues an `ask_resolved` event when the ask has a `workbench_ask_id`. `POST /asks/{ask_id}/resolve` queues nothing: it answers 409.
-- `GET /sync/status` shows the cursors, the last run and how many events are waiting to be sent. `GET /workbench/{resource}` lists synced records. Both need a Boardroom token.
-- The Workbench contract above is assumed: the design doc lives in Workbench and was not available here. Adjust `boardroom/workbench.py` if Workbench's read API differs.
+- A decision made in Telegram queues a resolution when the ask has a `workbench_ask_id`. `POST /asks/{ask_id}/resolve` queues nothing: it answers 409.
+- `GET /sync/status` shows the feed cursor, the last run and how many events are waiting to be sent. `GET /workbench/{resource}` lists synced records. Both need a Boardroom token.

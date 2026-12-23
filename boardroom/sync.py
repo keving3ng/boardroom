@@ -1,9 +1,9 @@
-"""Scheduled pull of changed Workbench records into Boardroom, keyed by updated_at.
+"""Scheduled pull of Workbench's change feed (GET /api/boardroom/sync) into Boardroom.
 
-Each resource has a cursor (updated_at, id) of the last record stored. A sync asks
-Workbench for records after that cursor, page by page, upserts them and advances the
-cursor in the same transaction, so a crash never skips records. Resolved asks wait in
-an outbox and are posted back to Workbench as ask_resolved events on each run.
+Workbench returns changed tasks, new events and new runs with one opaque cursor. Each page's
+records and the returned cursor are stored in the same transaction, and the cursor is sent back
+on the next pull, so a crash re-fetches a page rather than skipping it. Resolved asks wait in an
+outbox and are posted to POST /api/boardroom/asks/{id}/resolve on each run.
 """
 
 from __future__ import annotations
@@ -35,10 +35,9 @@ CREATE TABLE IF NOT EXISTS workbench_records (
     PRIMARY KEY (resource, id)
 );
 CREATE INDEX IF NOT EXISTS workbench_records_updated ON workbench_records (resource, updated_at);
-CREATE TABLE IF NOT EXISTS sync_cursors (
-    resource TEXT PRIMARY KEY,
-    updated_at TEXT NOT NULL,
-    last_id TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS sync_feed (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    cursor TEXT NOT NULL,
     advanced_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sync_runs (
@@ -62,9 +61,9 @@ CREATE TABLE IF NOT EXISTS workbench_outbox (
 
 
 class Source(Protocol):
-    def changed(self, resource: str, updated_after: str | None, after_id: str | None, limit: int) -> list[dict[str, Any]]: ...
+    def changes(self, cursor: str | None, limit: int) -> dict[str, Any]: ...
 
-    def post_ask_resolved(self, payload: dict[str, Any]) -> None: ...
+    def resolve_ask(self, ask_id: str, version: int, outcome: str, telegram_user_id: str | None) -> None: ...
 
 
 def utc_now() -> str:
@@ -78,11 +77,10 @@ def ensure_sync_schema(connection: sqlite3.Connection) -> None:
     connection.commit()
 
 
-def cursor_for(connection: sqlite3.Connection, resource: str) -> tuple[str, str] | None:
-    row = connection.execute(
-        "SELECT updated_at, last_id FROM sync_cursors WHERE resource = ?", (resource,)
-    ).fetchone()
-    return None if row is None else (row[0], row[1])
+def feed_cursor(connection: sqlite3.Connection) -> str | None:
+    """The cursor Workbench returned with the last stored page; None before the first pull."""
+    row = connection.execute("SELECT cursor FROM sync_feed WHERE id = 1").fetchone()
+    return None if row is None else row[0]
 
 
 def record(connection: sqlite3.Connection, resource: str, record_id: str) -> dict[str, Any] | None:
@@ -92,9 +90,17 @@ def record(connection: sqlite3.Connection, resource: str, record_id: str) -> dic
     return None if row is None else json.loads(row[0])
 
 
-def queue_ask_resolved(connection: sqlite3.Connection, ask_id: str, resolution: str, resolved_by: str | None = None) -> int:
-    """Put the event in the outbox. The caller owns the transaction, so it is saved with the decision or not at all."""
-    payload = {"ask_id": ask_id, "resolution": resolution, "resolved_by": resolved_by, "resolved_at": utc_now()}
+def queue_ask_resolved(
+    connection: sqlite3.Connection,
+    ask_id: str,
+    version: int,
+    outcome: str,
+    telegram_user_id: str | None,
+    resolved_by: str | None = None,
+) -> int:
+    """Put the resolution in the outbox. The caller owns the transaction, so it is saved with the decision or not at all."""
+    payload = {"ask_id": ask_id, "version": version, "outcome": outcome, "telegram_user_id": telegram_user_id,
+               "resolved_by": resolved_by, "resolved_at": utc_now()}
     cursor = connection.execute(
         "INSERT INTO workbench_outbox (kind, payload, created_at) VALUES (?, ?, ?)",
         (ASK_RESOLVED, json.dumps(payload), payload["resolved_at"]),
@@ -110,14 +116,6 @@ def list_records(connection: sqlite3.Connection, resource: str, limit: int) -> l
         (resource, limit),
     ).fetchall()
     return [json.loads(row[0]) for row in rows]
-
-
-def _key(item: dict[str, Any]) -> tuple[str, str]:
-    record_id = item.get("id")
-    updated_at = item.get("updated_at")
-    if record_id is None or not isinstance(updated_at, str) or not updated_at:
-        raise WorkbenchError("record without id or updated_at")
-    return updated_at, str(record_id)
 
 
 INTEGER_ID = re.compile(r"-?[0-9]+")
@@ -143,32 +141,54 @@ def compare_ids(left: str, right: str) -> int:
     return 0
 
 
-def _order(key: tuple[str, str]) -> tuple[str, tuple[int, int, str]]:
-    updated_at, record_id = key
-    return updated_at, id_order(record_id)
+def _time(value: Any, what: str) -> str:
+    """Workbench times are Unix seconds; store them as fixed-format UTC text so they sort as text."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)) or value == "":
+        raise WorkbenchError(f"{what} without a time")
+    if isinstance(value, str):
+        return value
+    try:
+        moment = datetime.fromtimestamp(float(value), timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        raise WorkbenchError(f"{what} has a time out of range") from None
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
-def pull_resource(
+def feed_rows(page: dict[str, Any]) -> list[tuple[str, str, str, dict[str, Any]]]:
+    """(resource, id, updated_at, item) for every record on a page; raises before anything is stored."""
+    rows: list[tuple[str, str, str, dict[str, Any]]] = []
+    for task in page["tasks"]:
+        if not isinstance(task, dict) or task.get("id") is None:
+            raise WorkbenchError("task without an id")
+        rows.append(("tasks", str(task["id"]), _time(task.get("updated_at"), "task"), task))
+    for event in page["events"]:
+        if not isinstance(event, dict) or event.get("id") is None:
+            raise WorkbenchError("event without an id")
+        at = _time(event.get("created_at"), "event")
+        rows.append(("task_events", str(event["id"]), at, event))
+        if event.get("kind") == "dispatch":
+            rows.append(("usage", str(event["id"]), at, event))
+    for run in page["runs"]:
+        if not isinstance(run, dict) or run.get("agent") is None or run.get("run_key") is None:
+            raise WorkbenchError("run without an agent or run_key")
+        rows.append(("run_metrics", f"{run['agent']}:{run['run_key']}", _time(run.get("recorded_at"), "run"), run))
+    return rows
+
+
+def pull_feed(
     connection: sqlite3.Connection,
     source: Source,
-    resource: str,
     page_size: int = PAGE_SIZE,
     lock: threading.Lock | None = None,
-) -> int:
-    """Fetch pages without holding the lock; take it only to read the cursor and to store a page."""
+) -> dict[str, int]:
+    """Fetch pages without holding the lock; take it only to read the cursor and to store a page with its cursor."""
     guard = lock or threading.Lock()
-    stored = 0
+    counts = {resource: 0 for resource in RESOURCES}
     for _ in range(MAX_PAGES_PER_RUN):
         with guard:
-            cursor = cursor_for(connection, resource)
-        updated_after, after_id = cursor if cursor else (None, None)
-        items = source.changed(resource, updated_after, after_id, page_size)
-        if not items:
-            break
-        keys = [_key(item) for item in items]
-        newest = max(keys, key=_order)
-        if cursor is not None and _order(newest) <= _order(cursor):
-            break
+            cursor = feed_cursor(connection)
+        page = source.changes(cursor, page_size)
+        rows = feed_rows(page)
         now = utc_now()
         with guard, connection:
             connection.executemany(
@@ -179,20 +199,22 @@ def pull_resource(
                     updated_at = excluded.updated_at, body = excluded.body, synced_at = excluded.synced_at
                 WHERE excluded.updated_at >= workbench_records.updated_at
                 """,
-                [(resource, key[1], key[0], json.dumps(item, sort_keys=True), now) for key, item in zip(keys, items)],
+                [(resource, record_id, at, json.dumps(item, sort_keys=True), now)
+                 for resource, record_id, at, item in rows],
             )
-            connection.execute(
-                """
-                INSERT INTO sync_cursors (resource, updated_at, last_id, advanced_at) VALUES (?, ?, ?, ?)
-                ON CONFLICT (resource) DO UPDATE SET
-                    updated_at = excluded.updated_at, last_id = excluded.last_id, advanced_at = excluded.advanced_at
-                """,
-                (resource, newest[0], newest[1], now),
-            )
-        stored += len(items)
-        if len(items) < page_size:
+            if page["cursor"] != cursor:
+                connection.execute(
+                    """
+                    INSERT INTO sync_feed (id, cursor, advanced_at) VALUES (1, ?, ?)
+                    ON CONFLICT (id) DO UPDATE SET cursor = excluded.cursor, advanced_at = excluded.advanced_at
+                    """,
+                    (page["cursor"], now),
+                )
+        for resource, *_ in rows:
+            counts[resource] += 1
+        if not page.get("more") or page["cursor"] == cursor:
             break
-    return stored
+    return counts
 
 
 def flush_outbox(connection: sqlite3.Connection, source: Source, lock: threading.Lock | None = None) -> int:
@@ -205,8 +227,11 @@ def flush_outbox(connection: sqlite3.Connection, source: Source, lock: threading
     for row_id, kind, payload in rows:
         if kind != ASK_RESOLVED:
             continue
+        event = json.loads(payload)
+        # Events queued before BOARDROOM-14 carry "resolution" and no version; Workbench's first version is 1.
+        outcome = event.get("outcome") or event.get("resolution")
         try:
-            source.post_ask_resolved(json.loads(payload))
+            source.resolve_ask(event["ask_id"], event.get("version") or 1, outcome, event.get("telegram_user_id"))
         except WorkbenchError as error:
             with guard, connection:
                 connection.execute(
@@ -230,13 +255,12 @@ def sync_once(connection: sqlite3.Connection, source: Source, lock: threading.Lo
         run_id = connection.execute(
             "INSERT INTO sync_runs (started_at, status) VALUES (?, 'running')", (utc_now(),)
         ).lastrowid
-    counts: dict[str, int] = {}
+    counts = {resource: 0 for resource in RESOURCES}
     errors: list[str] = []
-    for resource in RESOURCES:
-        try:
-            counts[resource] = pull_resource(connection, source, resource, lock=guard)
-        except WorkbenchError as error:
-            errors.append(f"{resource}: {error}")
+    try:
+        counts = pull_feed(connection, source, lock=guard)
+    except WorkbenchError as error:
+        errors.append(f"sync: {error}")
     sent = flush_outbox(connection, source, guard)
     status = "error" if errors else "ok"
     with guard, connection:
@@ -248,12 +272,8 @@ def sync_once(connection: sqlite3.Connection, source: Source, lock: threading.Lo
 
 
 def sync_status(connection: sqlite3.Connection) -> dict[str, Any]:
-    cursors = {
-        resource: {"updated_at": updated_at, "last_id": last_id, "advanced_at": advanced_at}
-        for resource, updated_at, last_id, advanced_at in connection.execute(
-            "SELECT resource, updated_at, last_id, advanced_at FROM sync_cursors ORDER BY resource"
-        )
-    }
+    row = connection.execute("SELECT cursor, advanced_at FROM sync_feed WHERE id = 1").fetchone()
+    feed = None if row is None else {"cursor": row[0], "advanced_at": row[1]}
     last = connection.execute(
         "SELECT started_at, finished_at, status, records FROM sync_runs ORDER BY id DESC LIMIT 1"
     ).fetchone()
@@ -261,7 +281,7 @@ def sync_status(connection: sqlite3.Connection) -> dict[str, Any]:
     last_run = None
     if last is not None:
         last_run = {"started_at": last[0], "finished_at": last[1], "status": last[2], "records": last[3]}
-    return {"cursors": cursors, "last_run": last_run, "outbox_pending": pending}
+    return {"feed": feed, "last_run": last_run, "outbox_pending": pending}
 
 
 class SyncScheduler:

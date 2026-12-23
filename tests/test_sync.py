@@ -1,3 +1,4 @@
+import base64
 import json
 import tempfile
 import threading
@@ -14,28 +15,38 @@ from boardroom import tokens
 from boardroom.server import build_server
 from boardroom.store import open_store
 from boardroom.sync import (
-    cursor_for,
     ensure_sync_schema,
+    feed_cursor,
     flush_outbox,
     list_records,
-    pull_resource,
+    pull_feed,
     queue_ask_resolved,
     record,
     sync_once,
 )
-from boardroom.workbench import RESOURCES, WorkbenchClient, WorkbenchError, client_from_environment
+from boardroom.workbench import WorkbenchClient, WorkbenchError, client_from_environment
 
 TOKEN = "test-token-not-a-secret"
+T0 = 1797660000.0  # 2026-12-19T06:00:00Z, Workbench stores times as Unix seconds
 
 
 class FakeWorkbench:
-    """A Workbench sync API in memory: keyset pages ordered by (updated_at, id)."""
+    """Workbench's Boardroom contract in memory (docs/agents.md, workbench/sync_feed.py at Workbench 1a48280).
+
+    GET /api/boardroom/sync?cursor=&limit= returns tasks changed after the cursor (by updated_at, then id),
+    new events (by id) and new runs (by recorded_at, agent, run_key), the next cursor and `more`.
+    POST /api/boardroom/asks/{id}/resolve takes {"version", "outcome", "telegram_user_id"}.
+    Every other path is a 404, as in Workbench.
+    """
 
     def __init__(self) -> None:
-        self.records: dict[str, dict[str, dict[str, Any]]] = {resource: {} for resource in RESOURCES}
+        self.tasks: dict[str, dict[str, Any]] = {}
         self.events: list[dict[str, Any]] = []
+        self.runs: list[dict[str, Any]] = []
+        self.resolutions: list[tuple[str, dict[str, Any]]] = []
         self.requests: list[tuple[str, str, str | None]] = []
-        self.fail_events = False
+        self.issued: list[str] = []
+        self.fail_resolve = False
         self.lock = threading.Lock()
         fake = self
 
@@ -43,23 +54,29 @@ class FakeWorkbench:
             def do_GET(self) -> None:
                 fake.requests.append(("GET", self.path, self.headers.get("Authorization")))
                 parsed = urllib.parse.urlparse(self.path)
-                resource = parsed.path.rsplit("/", 1)[-1]
+                if parsed.path != "/api/boardroom/sync":
+                    self.reply(404, {"error": "Not found"})
+                    return
                 query = dict(urllib.parse.parse_qsl(parsed.query))
-                with fake.lock:
-                    rows = sorted(fake.records.get(resource, {}).values(), key=lambda r: (r.get("updated_at", ""), r["id"]))
-                if "updated_after" in query:
-                    after_id = query.get("after_id", "")
-                    rows = [r for r in rows if "updated_at" not in r or fake.after(r, query["updated_after"], after_id)]
-                self.reply(200, {"items": rows[: int(query["limit"])]})
+                try:
+                    body = fake.feed(query.get("cursor"), int(query.get("limit", "200")))
+                except (ValueError, KeyError):
+                    self.reply(400, {"error": "cursor is not one this feed issued"})
+                    return
+                self.reply(200, body)
 
             def do_POST(self) -> None:
                 fake.requests.append(("POST", self.path, self.headers.get("Authorization")))
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                if fake.fail_events:
+                parts = urllib.parse.urlparse(self.path).path.split("/")
+                if len(parts) != 6 or parts[1:4] != ["api", "boardroom", "asks"] or parts[5] != "resolve":
+                    self.reply(404, {"error": "Not found"})
+                    return
+                if fake.fail_resolve:
                     self.reply(503, {"error": "unavailable"})
                     return
-                fake.events.append(body)
-                self.reply(202, {})
+                fake.resolutions.append((urllib.parse.unquote(parts[4]), body))
+                self.reply(200, {"id": "BR-1", "kind": "ask_resolution"})
 
             def reply(self, status: int, body: dict[str, Any]) -> None:
                 payload = json.dumps(body).encode("utf-8")
@@ -76,15 +93,48 @@ class FakeWorkbench:
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
-    @staticmethod
-    def after(row: dict[str, Any], updated_after: str, after_id: str) -> bool:
-        """Like a database keyset query: an integer id column compares as integers, a text one as text."""
-        cursor_id: Any = int(after_id) if isinstance(row["id"], int) else after_id
-        return (row["updated_at"], row["id"]) > (updated_after, cursor_id)
-
-    def put(self, resource: str, record_id: Any, updated_at: str, **fields: Any) -> None:
+    def feed(self, cursor: str | None, limit: int) -> dict[str, Any]:
+        if cursor:
+            position = json.loads(base64.urlsafe_b64decode(cursor.encode()))
+            position = {"task": tuple(position["task"]), "event": int(position["event"]), "run": tuple(position["run"])}
+        else:
+            position = {"task": (0.0, ""), "event": 0, "run": (0.0, "", "")}
         with self.lock:
-            self.records[resource][str(record_id)] = {"id": record_id, "updated_at": updated_at, **fields}
+            tasks = sorted((t for t in self.tasks.values() if (t["updated_at"], t["id"]) > position["task"]),
+                           key=lambda t: (t["updated_at"], t["id"]))
+            events = [e for e in self.events if e["id"] > position["event"]]
+            runs = sorted((r for r in self.runs if (r["recorded_at"], r["agent"], r["run_key"]) > position["run"]),
+                          key=lambda r: (r["recorded_at"], r["agent"], r["run_key"]))
+        more = any(len(rows) > limit for rows in (tasks, events, runs))
+        tasks, events, runs = tasks[:limit], events[:limit], runs[:limit]
+        if tasks:
+            position["task"] = (tasks[-1]["updated_at"], tasks[-1]["id"])
+        if events:
+            position["event"] = events[-1]["id"]
+        if runs:
+            position["run"] = (runs[-1]["recorded_at"], runs[-1]["agent"], runs[-1]["run_key"])
+        next_cursor = base64.urlsafe_b64encode(json.dumps(position, sort_keys=True).encode()).decode()
+        self.issued.append(next_cursor)
+        return {"tasks": tasks, "events": events, "runs": runs, "cursor": next_cursor, "more": more}
+
+    def put_task(self, task_id: str, updated_at: float, **fields: Any) -> None:
+        with self.lock:
+            self.tasks[task_id] = {"id": task_id, "updated_at": updated_at, **fields}
+
+    def add_event(self, task_id: str, kind: str, created_at: float, **fields: Any) -> int:
+        with self.lock:
+            event_id = len(self.events) + 1
+            self.events.append({"id": event_id, "task_id": task_id, "kind": kind, "actor": "agent", "body": "{}",
+                                "created_at": created_at, **fields})
+            return event_id
+
+    def add_run(self, agent: str, run_key: str, recorded_at: float, **fields: Any) -> None:
+        with self.lock:
+            self.runs.append({"agent": agent, "run_key": run_key, "recorded_at": recorded_at, "turns": 3, **fields})
+
+    def sync_gets(self) -> list[dict[str, str]]:
+        return [dict(urllib.parse.parse_qsl(urllib.parse.urlparse(path).query))
+                for method, path, _ in self.requests if method == "GET"]
 
     def close(self) -> None:
         self.server.shutdown()
@@ -102,131 +152,136 @@ class SyncTestCase(unittest.TestCase):
         self.workbench.close()
         self.connection.close()
 
-
-class PullTest(SyncTestCase):
-    def test_first_sync_stores_every_record_and_sets_the_cursor(self) -> None:
-        self.workbench.put("tasks", "T-1", "2026-12-18T10:00:00Z", title="first")
-        self.workbench.put("tasks", "T-2", "2026-12-18T11:00:00Z", title="second")
-
-        self.assertEqual(pull_resource(self.connection, self.client, "tasks"), 2)
-
-        self.assertEqual(record(self.connection, "tasks", "T-1")["title"], "first")
-        self.assertEqual(cursor_for(self.connection, "tasks"), ("2026-12-18T11:00:00Z", "T-2"))
-
-    def test_cursor_advances_and_only_changed_records_are_fetched(self) -> None:
-        self.workbench.put("tasks", "T-1", "2026-12-18T10:00:00Z", status="ready")
-        pull_resource(self.connection, self.client, "tasks")
-        self.workbench.put("tasks", "T-1", "2026-12-19T09:00:00Z", status="done")
-
-        self.assertEqual(pull_resource(self.connection, self.client, "tasks"), 1)
-
-        self.assertEqual(record(self.connection, "tasks", "T-1")["status"], "done")
-        self.assertEqual(cursor_for(self.connection, "tasks"), ("2026-12-19T09:00:00Z", "T-1"))
-        last_get = [path for method, path, _ in self.workbench.requests if method == "GET"][-1]
-        self.assertIn("updated_after=2026-12-18T10%3A00%3A00Z", last_get)
-        self.assertIn("after_id=T-1", last_get)
-
-    def test_nothing_new_leaves_the_cursor_where_it_was(self) -> None:
-        self.workbench.put("usage", 1, "2026-12-18T10:00:00Z", tokens=10)
-        pull_resource(self.connection, self.client, "usage")
-
-        self.assertEqual(pull_resource(self.connection, self.client, "usage"), 0)
-        self.assertEqual(cursor_for(self.connection, "usage"), ("2026-12-18T10:00:00Z", "1"))
-
-    def test_records_sharing_an_updated_at_across_pages_are_not_skipped(self) -> None:
-        for number in range(7):
-            self.workbench.put("mcp_calls", f"c{number}", "2026-12-18T10:00:00Z", tool="search")
-
-        self.assertEqual(pull_resource(self.connection, self.client, "mcp_calls", page_size=3), 7)
-
-        stored = self.connection.execute(
-            "SELECT COUNT(*) FROM workbench_records WHERE resource = 'mcp_calls'"
+    def count(self, resource: str) -> int:
+        return self.connection.execute(
+            "SELECT COUNT(*) FROM workbench_records WHERE resource = ?", (resource,)
         ).fetchone()[0]
-        self.assertEqual(stored, 7)
 
-    def test_integer_ids_sharing_an_updated_at_across_a_digit_boundary_are_all_stored(self) -> None:
-        """BOARDROOM-11: ids 1-9 then 10-15 at one updated_at; text order put "15" before "9"."""
-        same_time = "2026-12-19T06:00:00Z"
-        for number in range(1, 10):
-            self.workbench.put("task_events", number, same_time)
-        self.assertEqual(pull_resource(self.connection, self.client, "task_events"), 9)
-        self.assertEqual(cursor_for(self.connection, "task_events"), (same_time, "9"))
-        for number in range(10, 16):
-            self.workbench.put("task_events", number, same_time)
 
-        self.assertEqual(pull_resource(self.connection, self.client, "task_events"), 6)
+class FeedContractTest(SyncTestCase):
+    """BOARDROOM-14: Workbench serves GET /api/boardroom/sync, not /api/v1/sync/{resource}."""
 
-        self.assertEqual(cursor_for(self.connection, "task_events"), (same_time, "15"))
-        stored = self.connection.execute(
-            "SELECT COUNT(*) FROM workbench_records WHERE resource = 'task_events'"
-        ).fetchone()[0]
-        self.assertEqual(stored, 15)
-        self.assertEqual(pull_resource(self.connection, self.client, "task_events"), 0)
-
-    def test_integer_ids_across_full_pages_pick_the_numerically_newest_id(self) -> None:
-        """BOARDROOM-11: the newest of a full page 6-10 is 10, not "9", so no page is skipped."""
-        for number in range(1, 16):
-            self.workbench.put("task_events", number, "2026-12-19T06:00:00Z")
-
-        self.assertEqual(pull_resource(self.connection, self.client, "task_events", page_size=5), 15)
-
-        self.assertEqual(cursor_for(self.connection, "task_events"), ("2026-12-19T06:00:00Z", "15"))
-
-    def test_text_ids_still_order_as_text(self) -> None:
-        for name in ("BENCH-220", "BENCH-3", "BENCH-1000"):
-            self.workbench.put("tasks", name, "2026-12-19T06:00:00Z")
-
-        self.assertEqual(pull_resource(self.connection, self.client, "tasks", page_size=2), 3)
-
-        self.assertEqual(cursor_for(self.connection, "tasks"), ("2026-12-19T06:00:00Z", "BENCH-3"))
-        self.assertEqual(pull_resource(self.connection, self.client, "tasks", page_size=2), 0)
-
-    def test_bad_page_stores_nothing_and_keeps_the_cursor(self) -> None:
-        self.workbench.put("task_events", "e1", "2026-12-18T10:00:00Z")
-        pull_resource(self.connection, self.client, "task_events")
-        self.workbench.records["task_events"]["e2"] = {"id": "e2"}
-
-        with self.assertRaises(WorkbenchError):
-            pull_resource(self.connection, self.client, "task_events")
-        self.assertEqual(cursor_for(self.connection, "task_events"), ("2026-12-18T10:00:00Z", "e1"))
-        self.assertIsNone(record(self.connection, "task_events", "e2"))
-
-    def test_sync_once_pulls_every_resource_and_sends_the_token(self) -> None:
-        for resource in RESOURCES:
-            self.workbench.put(resource, "x", "2026-12-18T10:00:00Z")
+    def test_pulls_tasks_events_and_runs_from_the_boardroom_sync_route(self) -> None:
+        self.workbench.put_task("BENCH-1", T0, title="first")
+        self.workbench.add_event("BENCH-1", "claimed", T0 + 1)
+        self.workbench.add_event("BENCH-1", "dispatch", T0 + 2)
+        self.workbench.add_run("bullpen", "run-1", T0 + 3, outcome="done")
 
         result = sync_once(self.connection, self.client)
 
-        self.assertEqual(result["status"], "ok")
-        self.assertEqual(result["records"], {resource: 1 for resource in RESOURCES})
+        self.assertEqual(result["status"], "ok", result["errors"])
+        self.assertEqual(record(self.connection, "tasks", "BENCH-1")["title"], "first")
+        self.assertEqual(record(self.connection, "task_events", "1")["kind"], "claimed")
+        self.assertEqual(record(self.connection, "usage", "2")["kind"], "dispatch")
+        self.assertIsNone(record(self.connection, "usage", "1"))
+        self.assertEqual(record(self.connection, "run_metrics", "bullpen:run-1")["outcome"], "done")
+        self.assertEqual(result["records"]["tasks"], 1)
+        self.assertEqual(result["records"]["task_events"], 2)
+        self.assertEqual(result["records"]["run_metrics"], 1)
+        paths = {urllib.parse.urlparse(path).path for _, path, _ in self.workbench.requests}
+        self.assertEqual(paths, {"/api/boardroom/sync"})
         self.assertTrue(all(auth == f"Bearer {TOKEN}" for _, _, auth in self.workbench.requests))
 
-    def test_one_failing_resource_does_not_stop_the_others(self) -> None:
-        self.workbench.records["usage"]["u"] = {"id": "u"}
-        self.workbench.put("tasks", "T-1", "2026-12-18T10:00:00Z")
+    def test_stores_the_returned_cursor_and_sends_it_back_next_time(self) -> None:
+        self.workbench.put_task("BENCH-1", T0, status="ready")
+
+        pull_feed(self.connection, self.client)
+
+        self.assertNotIn("cursor", self.workbench.sync_gets()[0])
+        self.assertEqual(feed_cursor(self.connection), self.workbench.issued[-1])
+        issued = self.workbench.issued[-1]
+        self.workbench.put_task("BENCH-1", T0 + 60, status="done")
+
+        self.assertEqual(pull_feed(self.connection, self.client)["tasks"], 1)
+
+        self.assertEqual(self.workbench.sync_gets()[-1]["cursor"], issued)
+        self.assertEqual(record(self.connection, "tasks", "BENCH-1")["status"], "done")
+        self.assertEqual(feed_cursor(self.connection), self.workbench.issued[-1])
+
+    def test_an_idle_pull_stores_nothing_and_keeps_the_cursor(self) -> None:
+        self.workbench.add_event("BENCH-1", "claimed", T0)
+        pull_feed(self.connection, self.client)
+        cursor = feed_cursor(self.connection)
+
+        self.assertEqual(sum(pull_feed(self.connection, self.client).values()), 0)
+        self.assertEqual(feed_cursor(self.connection), cursor)
+
+    def test_more_pages_are_followed_until_workbench_says_no_more(self) -> None:
+        for number in range(7):
+            self.workbench.add_event(f"BENCH-{number}", "claimed", T0)
+            self.workbench.put_task(f"BENCH-{number}", T0)
+
+        counts = pull_feed(self.connection, self.client, page_size=3)
+
+        self.assertEqual((counts["tasks"], counts["task_events"]), (7, 7))
+        self.assertEqual((self.count("tasks"), self.count("task_events")), (7, 7))
+        self.assertEqual([get["limit"] for get in self.workbench.sync_gets()], ["3", "3", "3"])
+
+    def test_event_ids_crossing_a_digit_boundary_are_all_stored_and_listed_by_number(self) -> None:
+        for _ in range(15):
+            self.workbench.add_event("BENCH-1", "claimed", T0)
+
+        pull_feed(self.connection, self.client, page_size=4)
+
+        self.assertEqual(self.count("task_events"), 15)
+        listed = [item["id"] for item in list_records(self.connection, "task_events", 3)]
+        self.assertEqual(listed, [15, 14, 13])
+
+    def test_times_are_stored_as_sortable_utc_text(self) -> None:
+        self.workbench.put_task("BENCH-1", T0)
+        pull_feed(self.connection, self.client)
+        stored = self.connection.execute("SELECT updated_at FROM workbench_records").fetchone()[0]
+        self.assertEqual(stored, "2026-12-19T06:00:00.000000Z")
+
+    def test_a_page_with_a_bad_record_stores_nothing_and_keeps_the_cursor(self) -> None:
+        self.workbench.add_event("BENCH-1", "claimed", T0)
+        pull_feed(self.connection, self.client)
+        cursor = feed_cursor(self.connection)
+        self.workbench.put_task("BENCH-2", T0)
+        self.workbench.runs.append({"agent": "bullpen"})
+
+        with self.assertRaises(WorkbenchError):
+            pull_feed(self.connection, self.client)
+
+        self.assertEqual(feed_cursor(self.connection), cursor)
+        self.assertIsNone(record(self.connection, "tasks", "BENCH-2"))
+
+    def test_a_failed_pull_is_logged_and_the_outbox_still_flushes(self) -> None:
+        self.workbench.runs.append({"agent": "bullpen"})
+        queue_ask_resolved(self.connection, "BR-7", 1, "approved", "111")
 
         result = sync_once(self.connection, self.client)
 
         self.assertEqual(result["status"], "error")
-        self.assertIsNotNone(record(self.connection, "tasks", "T-1"))
+        self.assertEqual(result["asks_sent"], 1)
         status = self.connection.execute("SELECT status FROM sync_runs ORDER BY id DESC").fetchone()[0]
         self.assertEqual(status, "error")
 
 
 class AskResolvedTest(SyncTestCase):
-    def test_resolved_ask_is_posted_once(self) -> None:
-        queue_ask_resolved(self.connection, "ASK-1", "Ship it", "kevin")
+    """BOARDROOM-14: resolutions go to POST /api/boardroom/asks/{id}/resolve, not POST /api/v1/events."""
+
+    def test_resolution_is_posted_to_the_ask_resolve_route_once(self) -> None:
+        queue_ask_resolved(self.connection, "BR-12", 2, "approved", "111", "kevin")
 
         self.assertEqual(flush_outbox(self.connection, self.client), 1)
         self.assertEqual(flush_outbox(self.connection, self.client), 0)
 
-        self.assertEqual(len(self.workbench.events), 1)
-        event = self.workbench.events[0]
-        self.assertEqual((event["type"], event["ask_id"], event["resolution"]), ("ask_resolved", "ASK-1", "Ship it"))
+        self.assertEqual(self.workbench.resolutions,
+                         [("BR-12", {"version": 2, "outcome": "approved", "telegram_user_id": "111"})])
+        self.assertEqual([path for method, path, _ in self.workbench.requests if method == "POST"],
+                         ["/api/boardroom/asks/BR-12/resolve"])
+
+    def test_the_ask_id_is_quoted_into_one_path_segment(self) -> None:
+        queue_ask_resolved(self.connection, "a/b?c", 1, "rejected", "111")
+
+        self.assertEqual(flush_outbox(self.connection, self.client), 1)
+
+        self.assertEqual(self.workbench.resolutions[0][0], "a/b?c")
 
     def test_failed_post_is_retried_on_the_next_run(self) -> None:
-        queue_ask_resolved(self.connection, "ASK-2", "No")
-        self.workbench.fail_events = True
+        queue_ask_resolved(self.connection, "BR-2", 1, "approved", "111")
+        self.workbench.fail_resolve = True
 
         self.assertEqual(flush_outbox(self.connection, self.client), 0)
         attempts, error = self.connection.execute("SELECT attempts, last_error FROM workbench_outbox").fetchone()
@@ -234,9 +289,18 @@ class AskResolvedTest(SyncTestCase):
         self.assertIn("503", error)
         self.assertNotIn(TOKEN, error)
 
-        self.workbench.fail_events = False
+        self.workbench.fail_resolve = False
         self.assertEqual(flush_outbox(self.connection, self.client), 1)
-        self.assertEqual([event["ask_id"] for event in self.workbench.events], ["ASK-2"])
+        self.assertEqual([ask_id for ask_id, _ in self.workbench.resolutions], ["BR-2"])
+
+    def test_an_event_queued_before_this_change_is_still_sent(self) -> None:
+        old = {"ask_id": "BR-3", "resolution": "approved", "resolved_by": "kevin", "resolved_at": "2026-12-19T06:00:00Z"}
+        self.connection.execute("INSERT INTO workbench_outbox (kind, payload, created_at) VALUES "
+                                "('ask_resolved', ?, '2026-12-19T06:00:00Z')", (json.dumps(old),))
+
+        self.assertEqual(flush_outbox(self.connection, self.client), 1)
+
+        self.assertEqual(self.workbench.resolutions, [("BR-3", {"version": 1, "outcome": "approved"})])
 
 
 class ScheduledSyncTest(unittest.TestCase):
@@ -279,28 +343,29 @@ class ScheduledSyncTest(unittest.TestCase):
         self.fail(f"condition not met within {limit}s")
 
     def test_changed_task_appears_within_one_interval(self) -> None:
-        self.workbench.put("tasks", "T-9", "2026-12-18T10:00:00Z", status="ready")
+        self.workbench.put_task("BENCH-9", T0, status="ready")
         self.server.sync_scheduler.start()
-        self.wait_for(lambda: self.task_in_boardroom("T-9") is not None, self.interval)
+        self.wait_for(lambda: self.task_in_boardroom("BENCH-9") is not None, self.interval)
 
-        self.workbench.put("tasks", "T-9", "2026-12-19T06:00:00Z", status="done")
-        elapsed = self.wait_for(lambda: (self.task_in_boardroom("T-9") or {}).get("status") == "done", self.interval * 2)
+        self.workbench.put_task("BENCH-9", T0 + 60, status="done")
+        elapsed = self.wait_for(lambda: (self.task_in_boardroom("BENCH-9") or {}).get("status") == "done",
+                                self.interval * 2)
         self.assertLess(elapsed, self.interval + 0.2)
 
         self.wait_for(lambda: self.status()["last_run"]["status"] == "ok", self.interval * 2)
         status = self.status()
-        self.assertEqual(status["cursors"]["tasks"]["updated_at"], "2026-12-19T06:00:00Z")
+        self.assertEqual(status["feed"]["cursor"], self.workbench.issued[-1])
         self.assertEqual(status["outbox_pending"], 0)
 
     def test_synced_tasks_are_listed_newest_first(self) -> None:
-        self.workbench.put("tasks", "T-1", "2026-12-18T10:00:00Z", title="old")
-        self.workbench.put("tasks", "T-2", "2026-12-19T10:00:00Z", title="new")
+        self.workbench.put_task("BENCH-1", T0, title="old")
+        self.workbench.put_task("BENCH-2", T0 + 86400, title="new")
         self.server.sync_scheduler.start()
-        self.wait_for(lambda: self.task_in_boardroom("T-2") is not None, self.interval)
+        self.wait_for(lambda: self.task_in_boardroom("BENCH-2") is not None, self.interval)
 
         status, body = self.request("/workbench/tasks?limit=5", token=self.reader)
         self.assertEqual(status, 200)
-        self.assertEqual([task["id"] for task in body["tasks"]], ["T-2", "T-1"])
+        self.assertEqual([task["id"] for task in body["tasks"]], ["BENCH-2", "BENCH-1"])
         self.assertEqual(self.request("/workbench/tasks", token=None)[0], 401)
         self.assertEqual(self.request("/workbench/secrets", token=self.reader)[0], 404)
 
@@ -328,36 +393,37 @@ class LockTest(SyncTestCase):
         client = self.client
 
         class Probe:
-            def changed(self, *args: Any) -> list[dict[str, Any]]:
+            def changes(self, *args: Any) -> dict[str, Any]:
                 held_during_fetch.append(lock.locked())
-                return client.changed(*args)
+                return client.changes(*args)
 
-            def post_ask_resolved(self, payload: dict[str, Any]) -> None:
+            def resolve_ask(self, *args: Any) -> None:
                 held_during_fetch.append(lock.locked())
-                client.post_ask_resolved(payload)
+                client.resolve_ask(*args)
 
-        self.workbench.put("tasks", "T-1", "2026-12-18T10:00:00Z")
-        queue_ask_resolved(self.connection, "ASK-1", "Yes")
+        self.workbench.put_task("BENCH-1", T0)
+        queue_ask_resolved(self.connection, "BR-1", 1, "approved", "111")
 
         result = sync_once(self.connection, Probe(), lock)
 
         self.assertEqual(result["status"], "ok")
-        self.assertEqual(len(held_during_fetch), len(RESOURCES) + 1)
+        self.assertEqual(len(held_during_fetch), 2)
         self.assertFalse(any(held_during_fetch))
 
 
 class ReplayedPages:
     """A Workbench that replays pages regardless of the cursor, as after a restore or from a lagging copy."""
 
-    def __init__(self, *pages: list[dict[str, Any]]) -> None:
+    def __init__(self, *pages: dict[str, Any]) -> None:
         self.pages = list(pages)
         self.requests = 0
 
-    def changed(self, resource: str, updated_after: str | None, after_id: str | None, limit: int) -> list[dict[str, Any]]:
+    def changes(self, cursor: str | None, limit: int) -> dict[str, Any]:
         self.requests += 1
-        return self.pages[min(self.requests, len(self.pages)) - 1]
+        page = self.pages[min(self.requests, len(self.pages)) - 1]
+        return {"tasks": [], "events": [], "runs": [], "more": False, **page}
 
-    def post_ask_resolved(self, payload: dict[str, Any]) -> None:
+    def resolve_ask(self, *args: Any) -> None:
         raise AssertionError("not used")
 
 
@@ -369,57 +435,31 @@ class ReplayTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.connection.close()
 
-    def test_a_replayed_page_with_nothing_past_the_cursor_stores_nothing_and_stops(self) -> None:
-        page = [{"id": "T-1", "updated_at": "2026-12-18T10:00:00Z"}, {"id": "T-2", "updated_at": "2026-12-18T11:00:00Z"}]
-        source = ReplayedPages(page)
-
-        self.assertEqual(pull_resource(self.connection, source, "tasks", page_size=2), 2)
-        self.assertEqual(pull_resource(self.connection, source, "tasks", page_size=2), 0)
-
-        self.assertEqual(source.requests, 3)
-
     def test_an_older_version_replayed_after_a_newer_one_does_not_overwrite_it(self) -> None:
         source = ReplayedPages(
-            [{"id": "T-1", "updated_at": "2026-12-19T09:00:00Z", "status": "done"}],
-            [{"id": "T-1", "updated_at": "2026-12-18T10:00:00Z", "status": "ready"},
-             {"id": "T-2", "updated_at": "2026-12-20T08:00:00Z", "status": "ready"}],
+            {"tasks": [{"id": "T-1", "updated_at": T0 + 60, "status": "done"}], "cursor": "c1"},
+            {"tasks": [{"id": "T-1", "updated_at": T0, "status": "ready"},
+                       {"id": "T-2", "updated_at": T0 + 120, "status": "ready"}], "cursor": "c2"},
         )
-        pull_resource(self.connection, source, "tasks")
+        pull_feed(self.connection, source)
 
-        self.assertEqual(pull_resource(self.connection, source, "tasks"), 2)
+        self.assertEqual(pull_feed(self.connection, source)["tasks"], 2)
 
         self.assertEqual(record(self.connection, "tasks", "T-1")["status"], "done")
         self.assertEqual(record(self.connection, "tasks", "T-2")["status"], "ready")
+        self.assertEqual(feed_cursor(self.connection), "c2")
 
+    def test_a_page_that_says_more_but_returns_the_same_cursor_stops(self) -> None:
+        source = ReplayedPages({"tasks": [{"id": "T-1", "updated_at": T0}], "cursor": "c1", "more": True})
 
-SAME_TIME = "2026-12-19T06:00:00Z"
+        pull_feed(self.connection, source)
 
-
-class KeysetPages:
-    """A Workbench that pages by (updated_at, id), comparing ids by their own type: integers as numbers, text as text."""
-
-    def __init__(self, ids: list[Any]) -> None:
-        self.items = [{"id": record_id, "updated_at": SAME_TIME} for record_id in ids]
-
-    def add(self, ids: list[Any]) -> None:
-        self.items.extend({"id": record_id, "updated_at": SAME_TIME} for record_id in ids)
-
-    def changed(self, resource: str, updated_after: str | None, after_id: str | None, limit: int) -> list[dict[str, Any]]:
-        rows = sorted(self.items, key=lambda item: (item["updated_at"], item["id"]))
-        if updated_after is not None and after_id is not None:
-            rows = [item for item in rows if self.is_after(item, updated_after, after_id)]
-        return rows[:limit]
-
-    @staticmethod
-    def is_after(item: dict[str, Any], updated_after: str, after_id: str) -> bool:
-        cursor_id: Any = int(after_id) if isinstance(item["id"], int) else after_id
-        return (item["updated_at"], item["id"]) > (updated_after, cursor_id)
-
-    def post_ask_resolved(self, payload: dict[str, Any]) -> None:
-        raise AssertionError("not used")
+        self.assertEqual(source.requests, 2)
 
 
 class IdOrderTest(unittest.TestCase):
+    """BOARDROOM-12: listing orders integer ids by number and text ids as text."""
+
     def setUp(self) -> None:
         self.connection = open_store(":memory:")
         ensure_sync_schema(self.connection)
@@ -427,53 +467,24 @@ class IdOrderTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.connection.close()
 
-    def stored(self) -> int:
-        return self.connection.execute("SELECT COUNT(*) FROM workbench_records").fetchone()[0]
+    def listed(self, ids: list[Any], limit: int) -> list[str]:
+        tasks = [{"id": record_id, "updated_at": T0} for record_id in ids]
+        pull_feed(self.connection, ReplayedPages({"tasks": tasks, "cursor": "c"}))
+        return [str(item["id"]) for item in list_records(self.connection, "tasks", limit)]
 
-    def test_boardroom_11_integer_ids_crossing_a_digit_boundary_at_one_updated_at_are_stored(self) -> None:
-        source = KeysetPages(list(range(1, 10)))
-        self.assertEqual(pull_resource(self.connection, source, "task_events"), 9)
-        source.add(list(range(10, 16)))
+    def test_integer_ids_at_one_updated_at_are_listed_by_number(self) -> None:
+        self.assertEqual(self.listed([2, 9, 10, 15], 10), ["15", "10", "9", "2"])
 
-        self.assertEqual(pull_resource(self.connection, source, "task_events"), 6)
-
-        self.assertEqual(self.stored(), 15)
-        self.assertEqual(cursor_for(self.connection, "task_events"), (SAME_TIME, "15"))
-
-    def test_text_ids_at_one_updated_at_keep_text_order(self) -> None:
-        source = KeysetPages(["BENCH-220"])
-        pull_resource(self.connection, source, "tasks")
-        source.add(["BENCH-30"])
-
-        self.assertEqual(pull_resource(self.connection, source, "tasks"), 1)
-
-        self.assertEqual(self.stored(), 2)
-        self.assertEqual(cursor_for(self.connection, "tasks"), (SAME_TIME, "BENCH-30"))
-
-    def listed_ids(self, ids: list[Any], resource: str, limit: int) -> list[str]:
-        pull_resource(self.connection, KeysetPages(ids), resource)
-        return [str(item["id"]) for item in list_records(self.connection, resource, limit)]
-
-    def test_boardroom_12_integer_ids_at_one_updated_at_are_listed_by_number(self) -> None:
-        self.assertEqual(self.listed_ids([2, 9, 10, 15], "task_events", 10), ["15", "10", "9", "2"])
-
-    def test_boardroom_12_the_limit_keeps_the_numerically_newest_ids(self) -> None:
-        self.assertEqual(self.listed_ids([2, 9, 10, 15], "task_events", 2), ["15", "10"])
-
-    def test_boardroom_12_sqlite_orders_ids_in_workbench_order(self) -> None:
-        pull_resource(self.connection, KeysetPages(["2", "15", "BENCH-30", "9", "BENCH-220", "10"]), "task_events")
-
-        rows = self.connection.execute(
-            "SELECT id FROM workbench_records ORDER BY id COLLATE workbench_id"
-        ).fetchall()
-
-        self.assertEqual([row[0] for row in rows], ["2", "9", "10", "15", "BENCH-220", "BENCH-30"])
-
-    def test_listing_returns_at_most_limit_rows_when_the_resource_has_more(self) -> None:
-        self.assertEqual(len(self.listed_ids(list(range(1, 30)), "task_events", 5)), 5)
+    def test_the_limit_keeps_the_numerically_newest_ids(self) -> None:
+        self.assertEqual(self.listed([2, 9, 10, 15], 2), ["15", "10"])
 
     def test_text_ids_at_one_updated_at_keep_text_order_when_listed(self) -> None:
-        self.assertEqual(self.listed_ids(["BENCH-220", "BENCH-30"], "tasks", 10), ["BENCH-30", "BENCH-220"])
+        self.assertEqual(self.listed(["BENCH-220", "BENCH-30"], 10), ["BENCH-30", "BENCH-220"])
+
+    def test_sqlite_orders_ids_in_workbench_order(self) -> None:
+        self.listed(["2", "15", "BENCH-30", "9", "BENCH-220", "10"], 10)
+        rows = self.connection.execute("SELECT id FROM workbench_records ORDER BY id COLLATE workbench_id").fetchall()
+        self.assertEqual([row[0] for row in rows], ["2", "9", "10", "15", "BENCH-220", "BENCH-30"])
 
 
 class ConfigurationTest(unittest.TestCase):

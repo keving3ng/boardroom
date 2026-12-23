@@ -3,7 +3,8 @@
 An ask is created open. The bot posts it with Approve and Reject buttons and stores where it landed.
 Only a press from the configured approver's Telegram id resolves it; every press, refused ones too,
 is kept in ask_presses. When an ask carries a workbench_ask_id, its resolution is also queued as an
-ask_resolved event for the Workbench sync to post back.
+resolution for the Workbench sync to post to POST /api/boardroom/asks/{id}/resolve, with the
+Workbench ask's version (workbench_ask_version, default 1) and the approver's Telegram id.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ CREATE TABLE IF NOT EXISTS asks (
     detail TEXT NOT NULL DEFAULT '',
     topic TEXT NOT NULL,
     workbench_ask_id TEXT,
+    workbench_ask_version INTEGER,
     status TEXT NOT NULL DEFAULT 'open',
     created_by TEXT NOT NULL,
     created_at TEXT NOT NULL,
@@ -67,7 +69,21 @@ def utc_now() -> str:
 
 def ensure_ask_schema(connection: sqlite3.Connection) -> None:
     connection.executescript(ASK_SCHEMA)
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(asks)")}
+    if "workbench_ask_version" not in columns:
+        connection.execute("ALTER TABLE asks ADD COLUMN workbench_ask_version INTEGER")
     connection.commit()
+
+
+def _version(fields: dict[str, Any], workbench_ask_id: str | None) -> int | None:
+    value = fields.get("workbench_ask_version")
+    if value is None:
+        return 1 if workbench_ask_id else None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise InvalidInput("workbench_ask_version must be a whole number of 1 or more")
+    if not workbench_ask_id:
+        raise InvalidInput("workbench_ask_version needs workbench_ask_id")
+    return value
 
 
 def _text(fields: dict[str, Any], name: str, limit: int, required: bool) -> str:
@@ -91,11 +107,12 @@ def create_ask(connection: sqlite3.Connection, fields: Any, participant: str) ->
     if any(not c.isprintable() for c in topic):
         raise InvalidInput("topic must be printable text")
     workbench_ask_id = _text(fields, "workbench_ask_id", 128, required=False) or None
+    workbench_ask_version = _version(fields, workbench_ask_id)
     with connection:
         cursor = connection.execute(
-            "INSERT INTO asks (question, detail, topic, workbench_ask_id, created_by, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (question, detail, topic, workbench_ask_id, participant, utc_now()),
+            "INSERT INTO asks (question, detail, topic, workbench_ask_id, workbench_ask_version, created_by, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (question, detail, topic, workbench_ask_id, workbench_ask_version, participant, utc_now()),
         )
     return get_ask(connection, int(cursor.lastrowid))
 
@@ -193,5 +210,6 @@ def press(
     )
     ask = get_ask(connection, ask_id)
     if outcome == "resolved" and ask["workbench_ask_id"]:
-        sync.queue_ask_resolved(connection, ask["workbench_ask_id"], ask["status"], approver_name)
+        sync.queue_ask_resolved(connection, ask["workbench_ask_id"], ask["workbench_ask_version"] or 1,
+                                ask["status"], telegram_user_id, approver_name)
     return {"outcome": outcome, "ask": ask}

@@ -1,7 +1,7 @@
-"""Read-only HTTP client for the Workbench sync API. Standard library only.
+"""HTTP client for Workbench's Boardroom contract. Standard library only.
 
 Boardroom pulls from Workbench; Workbench never writes into Boardroom. The only thing
-Boardroom sends back is an ask_resolved event. See docs/workbench-sync.md for the contract.
+Boardroom sends back is an ask resolution. See docs/workbench-sync.md for the contract.
 """
 
 import json
@@ -14,6 +14,11 @@ from typing import Any
 URL_ENV = "WORKBENCH_URL"
 TOKEN_FILE_ENV = "WORKBENCH_TOKEN_FILE"
 DEFAULT_TIMEOUT = 30.0
+SYNC_PATH = "/api/boardroom/sync"
+RESOLVE_PATH = "/api/boardroom/asks/{ask_id}/resolve"
+FEED_STREAMS = ("tasks", "events", "runs")
+# What Boardroom stores and lists. The feed fills tasks, task_events, usage (dispatch events) and
+# run_metrics; Workbench has no source for mcp_calls or auth_daily, so those stay empty.
 RESOURCES = ("tasks", "usage", "task_events", "run_metrics", "mcp_calls", "auth_daily")
 
 
@@ -30,23 +35,28 @@ class WorkbenchClient:
     def __repr__(self) -> str:
         return f"WorkbenchClient(base_url={self.base_url!r})"
 
-    def changed(self, resource: str, updated_after: str | None, after_id: str | None, limit: int) -> list[dict[str, Any]]:
-        if resource not in RESOURCES:
-            raise ValueError(f"unknown Workbench resource: {resource}")
-        query: dict[str, str] = {"limit": str(limit)}
-        if updated_after is not None:
-            query["updated_after"] = updated_after
-        if after_id is not None:
-            query["after_id"] = after_id
-        path = f"/api/v1/sync/{resource}?{urllib.parse.urlencode(query)}"
-        body = self._request("GET", path, None)
-        items = body.get("items") if isinstance(body, dict) else None
-        if not isinstance(items, list):
-            raise WorkbenchError(f"{resource}: response has no items list")
-        return items
+    def changes(self, cursor: str | None, limit: int) -> dict[str, Any]:
+        """One page of GET /api/boardroom/sync: tasks, events and runs after the cursor, the next cursor and more."""
+        query = {"limit": str(limit)}
+        if cursor:
+            query["cursor"] = cursor
+        body = self._request("GET", f"{SYNC_PATH}?{urllib.parse.urlencode(query)}", None)
+        if not isinstance(body, dict):
+            raise WorkbenchError("sync: response is not an object")
+        for stream in FEED_STREAMS:
+            if not isinstance(body.get(stream), list):
+                raise WorkbenchError(f"sync: response has no {stream} list")
+        if not isinstance(body.get("cursor"), str) or not body["cursor"]:
+            raise WorkbenchError("sync: response has no cursor")
+        if not isinstance(body.get("more", False), bool):
+            raise WorkbenchError("sync: more is not true or false")
+        return body
 
-    def post_ask_resolved(self, payload: dict[str, Any]) -> None:
-        self._request("POST", "/api/v1/events", {"type": "ask_resolved", **payload})
+    def resolve_ask(self, ask_id: str, version: int, outcome: str, telegram_user_id: str | None) -> None:
+        payload: dict[str, Any] = {"version": version, "outcome": outcome}
+        if telegram_user_id:
+            payload["telegram_user_id"] = telegram_user_id
+        self._request("POST", RESOLVE_PATH.format(ask_id=urllib.parse.quote(ask_id, safe="")), payload)
 
     def _request(self, method: str, path: str, payload: dict[str, Any] | None) -> Any:
         data = None if payload is None else json.dumps(payload).encode("utf-8")
