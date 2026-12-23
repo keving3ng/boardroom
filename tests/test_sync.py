@@ -365,6 +365,65 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(record(self.connection, "tasks", "T-2")["status"], "ready")
 
 
+SAME_TIME = "2026-12-19T06:00:00Z"
+
+
+class KeysetPages:
+    """A Workbench that pages by (updated_at, id), comparing ids by their own type: integers as numbers, text as text."""
+
+    def __init__(self, ids: list[Any]) -> None:
+        self.items = [{"id": record_id, "updated_at": SAME_TIME} for record_id in ids]
+
+    def add(self, ids: list[Any]) -> None:
+        self.items.extend({"id": record_id, "updated_at": SAME_TIME} for record_id in ids)
+
+    def changed(self, resource: str, updated_after: str | None, after_id: str | None, limit: int) -> list[dict[str, Any]]:
+        rows = sorted(self.items, key=lambda item: (item["updated_at"], item["id"]))
+        if updated_after is not None and after_id is not None:
+            rows = [item for item in rows if self.is_after(item, updated_after, after_id)]
+        return rows[:limit]
+
+    @staticmethod
+    def is_after(item: dict[str, Any], updated_after: str, after_id: str) -> bool:
+        cursor_id: Any = int(after_id) if isinstance(item["id"], int) else after_id
+        return (item["updated_at"], item["id"]) > (updated_after, cursor_id)
+
+    def post_ask_resolved(self, payload: dict[str, Any]) -> None:
+        raise AssertionError("not used")
+
+
+class IdOrderTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.connection = open_store(":memory:")
+        ensure_sync_schema(self.connection)
+
+    def tearDown(self) -> None:
+        self.connection.close()
+
+    def stored(self) -> int:
+        return self.connection.execute("SELECT COUNT(*) FROM workbench_records").fetchone()[0]
+
+    def test_boardroom_11_integer_ids_crossing_a_digit_boundary_at_one_updated_at_are_stored(self) -> None:
+        source = KeysetPages(list(range(1, 10)))
+        self.assertEqual(pull_resource(self.connection, source, "task_events"), 9)
+        source.add(list(range(10, 16)))
+
+        self.assertEqual(pull_resource(self.connection, source, "task_events"), 6)
+
+        self.assertEqual(self.stored(), 15)
+        self.assertEqual(cursor_for(self.connection, "task_events"), (SAME_TIME, "15"))
+
+    def test_text_ids_at_one_updated_at_keep_text_order(self) -> None:
+        source = KeysetPages(["BENCH-220"])
+        pull_resource(self.connection, source, "tasks")
+        source.add(["BENCH-30"])
+
+        self.assertEqual(pull_resource(self.connection, source, "tasks"), 1)
+
+        self.assertEqual(self.stored(), 2)
+        self.assertEqual(cursor_for(self.connection, "tasks"), (SAME_TIME, "BENCH-30"))
+
+
 class ConfigurationTest(unittest.TestCase):
     def test_no_url_means_no_sync(self) -> None:
         self.assertIsNone(client_from_environment({}))
