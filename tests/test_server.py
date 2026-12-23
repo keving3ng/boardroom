@@ -86,6 +86,9 @@ class OversizedNumberTest(ServerCase):
                 body = json.dumps(okr).replace(": 1,", f": 1{'0' * digits},").encode()
                 self.assertEqual(self.request("/okrs", body)[0], 400)
 
+    def test_a_body_nested_too_deeply_is_refused_with_an_answer(self) -> None:
+        self.assertEqual(self.request("/decisions", b"[" * 60000)[0], 400)
+
     def test_ids_too_large_to_exist_are_not_found(self) -> None:
         huge = "9" * 30
         for path in (f"/okrs/{huge}/values", f"/asks/{huge}"):

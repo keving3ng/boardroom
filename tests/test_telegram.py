@@ -194,6 +194,7 @@ class AskThroughTelegramTest(TelegramServerCase):
         self.api.press(ask["id"], "approve", KEVIN)
         self.bot.run_once(0)
         self.api.fail.clear()
+        self.bot.approver_name = "renamed"
         self.api.press(ask["id"], "reject", KEVIN, message_id=499)
         self.bot.run_once(0)
 

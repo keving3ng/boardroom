@@ -5,7 +5,7 @@ Boardroom has its own Telegram bot. It is separate from the Leon and Bullpen bot
 ## Flow
 
 1. A participant with `boardroom_write` creates an ask: `POST /asks` with `question` (at most 300 characters), optional `detail` (at most 3000), optional `topic` (default `Boardroom`) and optional `workbench_ask_id`.
-2. The bot thread posts every unposted ask into its topic in the configured forum group, with **Approve** and **Reject** buttons. The bot creates each topic itself (`createForumTopic`) the first time an ask needs it and remembers its thread id in `telegram_topics`. If a topic was deleted in Telegram, the bot forgets it and creates a new one on the next round. A failed post is kept (`post_error`, `post_attempts`) and retried on the next round.
+2. The bot thread posts every unposted ask into its topic in the configured forum group, with **Approve** and **Reject** buttons. The bot creates each topic itself (`createForumTopic`) the first time an ask needs it and remembers its thread id in `telegram_topics`. If a topic was deleted in Telegram, the bot forgets it and creates a new one on the next round; asks it had already posted there are not posted again. A failed post is kept (`post_error`, `post_attempts`) and retried on the next round.
 3. The bot long-polls `getUpdates` for button presses. Each press is stored in `ask_presses` with its outcome:
    - `resolved`: the approver pressed an open ask. The ask becomes `approved` or `rejected` with `resolved_at`, `resolved_by` (the approver name, default `kevin`) and `resolved_telegram_id`. The message is edited to say who decided and when, and its buttons go away.
    - `not_approver`: anyone else pressed. Nothing changes; they see "Only Kevin can approve asks."

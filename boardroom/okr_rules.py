@@ -93,9 +93,9 @@ def parse_time(value: Any) -> datetime | None:
     if isinstance(value, str) and value:
         try:
             moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
+            return moment.astimezone(timezone.utc) if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+        except (OverflowError, ValueError):
             return None
-        return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
     return None
 
 

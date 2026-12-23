@@ -316,7 +316,8 @@ class CollectorRoutesTest(ServerCase):
 
     def test_restart_times_outside_the_calendar_are_refused(self):
         milliseconds = 1798004488880
-        for started_at in (milliseconds, 10**400, -(10**18)):
+        before_year_one, after_year_9999 = "0001-01-01T00:00:00+23:59", "9999-12-31T23:59:59-23:59"
+        for started_at in (milliseconds, 10**400, -(10**18), before_year_one, after_year_9999):
             with self.subTest(started_at=started_at):
                 body = {"service": "runner-1", "start_event": "restart", "started_at": started_at}
                 self.assertEqual(self.post("/restarts", body)[0], 400)

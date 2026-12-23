@@ -180,7 +180,7 @@ def make_handler(
                 raise BadRequest(TOO_LARGE, "body too large")
             try:
                 return json.loads(self.rfile.read(length) or b"null")
-            except ValueError:
+            except (ValueError, RecursionError):
                 raise BadRequest(BAD_REQUEST, "body must be JSON") from None
 
         def send_json(self, status: int, body: Any) -> None:

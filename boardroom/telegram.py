@@ -262,7 +262,7 @@ class Bot:
         edit = {
             "chat_id": self.chat_id,
             "message_id": message.get("message_id") or ask["message_id"],
-            "text": f"{ask_text(ask)}\n\n{label} by {self.approver_name} at {ask['resolved_at']}",
+            "text": f"{ask_text(ask)}\n\n{label} by {ask['resolved_by']} at {ask['resolved_at']}",
         }
         text = f"Already {label.lower()}." if result["outcome"] == "already_resolved" else f"{label}."
         return [("answerCallbackQuery", {**answer, "text": text}), ("editMessageText", edit)]
