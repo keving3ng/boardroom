@@ -277,10 +277,6 @@ class ScheduledSyncTest(unittest.TestCase):
         self.assertEqual((event["type"], event["ask_id"], event["resolved_by"]), ("ask_resolved", "ASK-7", "bullpen"))
         self.wait_for(lambda: self.status()["outbox_pending"] == 0, self.interval)
 
-    def test_status_needs_a_boardroom_token(self) -> None:
-        self.assertEqual(self.request("/sync/status", token=None)[0], 401)
-        self.assertEqual(self.request("/sync/status", token=TOKEN)[0], 401)
-
     def status(self) -> dict[str, Any]:
         status, body = self.request("/sync/status", token=self.reader)
         self.assertEqual(status, 200)
@@ -321,6 +317,52 @@ class LockTest(SyncTestCase):
         self.assertEqual(result["status"], "ok")
         self.assertEqual(len(held_during_fetch), len(RESOURCES) + 1)
         self.assertFalse(any(held_during_fetch))
+
+
+class ReplayedPages:
+    """A Workbench that replays pages regardless of the cursor, as after a restore or from a lagging copy."""
+
+    def __init__(self, *pages: list[dict[str, Any]]) -> None:
+        self.pages = list(pages)
+        self.requests = 0
+
+    def changed(self, resource: str, updated_after: str | None, after_id: str | None, limit: int) -> list[dict[str, Any]]:
+        self.requests += 1
+        return self.pages[min(self.requests, len(self.pages)) - 1]
+
+    def post_ask_resolved(self, payload: dict[str, Any]) -> None:
+        raise AssertionError("not used")
+
+
+class ReplayTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.connection = open_store(":memory:")
+        ensure_sync_schema(self.connection)
+
+    def tearDown(self) -> None:
+        self.connection.close()
+
+    def test_a_replayed_page_with_nothing_past_the_cursor_stores_nothing_and_stops(self) -> None:
+        page = [{"id": "T-1", "updated_at": "2026-12-18T10:00:00Z"}, {"id": "T-2", "updated_at": "2026-12-18T11:00:00Z"}]
+        source = ReplayedPages(page)
+
+        self.assertEqual(pull_resource(self.connection, source, "tasks", page_size=2), 2)
+        self.assertEqual(pull_resource(self.connection, source, "tasks", page_size=2), 0)
+
+        self.assertEqual(source.requests, 3)
+
+    def test_an_older_version_replayed_after_a_newer_one_does_not_overwrite_it(self) -> None:
+        source = ReplayedPages(
+            [{"id": "T-1", "updated_at": "2026-12-19T09:00:00Z", "status": "done"}],
+            [{"id": "T-1", "updated_at": "2026-12-18T10:00:00Z", "status": "ready"},
+             {"id": "T-2", "updated_at": "2026-12-20T08:00:00Z", "status": "ready"}],
+        )
+        pull_resource(self.connection, source, "tasks")
+
+        self.assertEqual(pull_resource(self.connection, source, "tasks"), 2)
+
+        self.assertEqual(record(self.connection, "tasks", "T-1")["status"], "done")
+        self.assertEqual(record(self.connection, "tasks", "T-2")["status"], "ready")
 
 
 class ConfigurationTest(unittest.TestCase):

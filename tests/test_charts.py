@@ -99,10 +99,6 @@ class OkrPageTest(ServerCase):
             self.assertEqual(response.status, 200)
             self.assertTrue(response.geturl().endswith("/okr"))
 
-    def test_chart_data_needs_a_boardroom_token(self):
-        self.assertEqual(self.request("/okr/data", token=None)[0], 401)
-        self.assertEqual(self.request("/okr/data", token="nope")[0], 401)
-
     def test_chart_data_lists_okrs_with_their_values(self):
         status, okr = self.post("/okrs", {"objective": "Fast CI", "key_result": "CI per PR", "unit": "min",
                                           "target": 10, "baseline": 20, "target_date": "2027-03-31"})

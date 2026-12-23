@@ -293,6 +293,31 @@ class PolicyBlockTest(unittest.TestCase):
         self.assertIsNone(unsynced["value"])
         self.assertIsNone(by(self.rows(synced=None), okr_rules.POLICY_COVERAGE)["2026-12-19"]["value"])
 
+    def test_events_read_newest_first_from_the_sync_store_are_put_back_in_time_order(self):
+        # collectors._feed hands synced task_events over newest first; the outage reason is on the later resume.
+        events = [
+            {"task_id": "G", "kind": "claim", "actor": "agent", "created_at": at(8)},
+            classified("G", "agent", at(9), "test_policy"),
+            {"task_id": "G", "kind": "claim_resumed", "actor": "agent", "created_at": at(10),
+             "body": json.dumps({"from": "blocked", "blocker": {"reason": "GitHub returned HTTP 502 while pushing"}})},
+        ]
+        rows = okr_rules.policy_block_rows([], events[::-1], "human", datetime(2026, 12, 19, 17, tzinfo=timezone.utc),
+                                           NOW, DAYS)
+        today = by(rows, okr_rules.POLICY_BLOCKS)["2026-12-19"]
+        self.assertEqual((today["value"], today["detail"]["outage"]), (0.0, 1))
+
+    def test_the_same_agent_claiming_again_after_a_block_starts_a_new_run(self):
+        events = [
+            {"task_id": "F", "kind": "claim", "actor": "agent", "created_at": at(8)},
+            classified("F", "agent", at(9), "test_policy"),
+            {"task_id": "F", "kind": "claim", "actor": "agent", "created_at": at(10)},
+            classified("F", "agent", at(11), "test_policy"),
+        ]
+        rows = okr_rules.policy_block_rows([], events, "human", datetime(2026, 12, 19, 17, tzinfo=timezone.utc),
+                                           NOW, DAYS)
+        today = by(rows, okr_rules.POLICY_BLOCKS)["2026-12-19"]
+        self.assertEqual((today["value"], today["detail"]["retries_deduplicated"]), (2.0, 0))
+
     def test_a_covered_day_without_blocks_is_zero_and_seven_known_days_give_a_trend(self):
         later = datetime(2026, 12, 26, 1, tzinfo=timezone.utc)
         days = okr_rules.window_days(later, 8)
