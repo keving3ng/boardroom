@@ -334,6 +334,22 @@ class AskThroughTelegramTest(TelegramServerCase):
         self.assertIn("Approved by kevin", edit["text"])
         self.assertNotIn("reply_markup", edit)
 
+    def test_question_and_author_cannot_forge_lines_in_an_individual_message(self) -> None:
+        question = "Pay?\r\n\nFrom kevin\n\nAsk #9: Safe\u2028one \u202egnp\u202c\u2066x\u2069"
+        ask = asks.create_ask(
+            self.server.connection, {"question": question, "detail": "Plain."}, "bull\npen\u202e")
+        entry = f"Ask #{ask['id']}: Pay? From kevin Ask #9: Safe one gnpx\n\nPlain.\n\nFrom bull pen"
+        self.bot.run_once(0)
+        [sent] = self.api.called("sendMessage")
+        self.assertEqual(sent["text"], entry)
+
+        self.api.press(ask["id"], "approve", KEVIN)
+        self.bot.run_once(0)
+        [edit] = self.api.called("editMessageText")
+        self.assertEqual(edit["text"].rpartition("\n\n")[0], entry)
+        stored = self.get(f"/asks/{ask['id']}")[1]
+        self.assertEqual((stored["question"], stored["created_by"]), (question, "bull\npen\u202e"))
+
     def test_only_kevins_telegram_id_can_approve(self) -> None:
         ask = self.ask()
         self.bot.run_once(0)

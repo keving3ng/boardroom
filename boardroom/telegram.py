@@ -159,10 +159,10 @@ def forget_topic(connection: sqlite3.Connection, chat_id: str, name: str) -> Non
 
 
 def ask_text(ask: dict[str, Any]) -> str:
-    parts = [f"Ask #{ask['id']}: {ask['question']}"]
+    parts = [f"Ask #{ask['id']}: {one_line(ask['question'])}"]
     if ask["detail"]:
         parts.append(ask["detail"])
-    parts.append(f"From {ask['created_by']}")
+    parts.append(f"From {one_line(ask['created_by'])}")
     return "\n\n".join(parts)
 
 
