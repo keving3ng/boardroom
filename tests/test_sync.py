@@ -45,10 +45,10 @@ class FakeWorkbench:
                 resource = parsed.path.rsplit("/", 1)[-1]
                 query = dict(urllib.parse.parse_qsl(parsed.query))
                 with fake.lock:
-                    rows = sorted(fake.records.get(resource, {}).values(), key=lambda r: (r.get("updated_at", ""), str(r["id"])))
+                    rows = sorted(fake.records.get(resource, {}).values(), key=lambda r: (r.get("updated_at", ""), r["id"]))
                 if "updated_after" in query:
-                    cursor = (query["updated_after"], query.get("after_id", ""))
-                    rows = [r for r in rows if (r.get("updated_at", ""), str(r["id"])) > cursor or "updated_at" not in r]
+                    after_id = query.get("after_id", "")
+                    rows = [r for r in rows if "updated_at" not in r or fake.after(r, query["updated_after"], after_id)]
                 self.reply(200, {"items": rows[: int(query["limit"])]})
 
             def do_POST(self) -> None:
@@ -74,6 +74,12 @@ class FakeWorkbench:
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    @staticmethod
+    def after(row: dict[str, Any], updated_after: str, after_id: str) -> bool:
+        """Like a database keyset query: an integer id column compares as integers, a text one as text."""
+        cursor_id: Any = int(after_id) if isinstance(row["id"], int) else after_id
+        return (row["updated_at"], row["id"]) > (updated_after, cursor_id)
 
     def put(self, resource: str, record_id: Any, updated_at: str, **fields: Any) -> None:
         with self.lock:
@@ -136,6 +142,43 @@ class PullTest(SyncTestCase):
             "SELECT COUNT(*) FROM workbench_records WHERE resource = 'mcp_calls'"
         ).fetchone()[0]
         self.assertEqual(stored, 7)
+
+    def test_integer_ids_sharing_an_updated_at_across_a_digit_boundary_are_all_stored(self) -> None:
+        """BOARDROOM-11: ids 1-9 then 10-15 at one updated_at; text order put "15" before "9"."""
+        same_time = "2026-12-19T06:00:00Z"
+        for number in range(1, 10):
+            self.workbench.put("task_events", number, same_time)
+        self.assertEqual(pull_resource(self.connection, self.client, "task_events"), 9)
+        self.assertEqual(cursor_for(self.connection, "task_events"), (same_time, "9"))
+        for number in range(10, 16):
+            self.workbench.put("task_events", number, same_time)
+
+        self.assertEqual(pull_resource(self.connection, self.client, "task_events"), 6)
+
+        self.assertEqual(cursor_for(self.connection, "task_events"), (same_time, "15"))
+        stored = self.connection.execute(
+            "SELECT COUNT(*) FROM workbench_records WHERE resource = 'task_events'"
+        ).fetchone()[0]
+        self.assertEqual(stored, 15)
+        self.assertEqual(pull_resource(self.connection, self.client, "task_events"), 0)
+
+    def test_integer_ids_across_full_pages_pick_the_numerically_newest_id(self) -> None:
+        """BOARDROOM-11: the newest of a full page 6-10 is 10, not "9", so no page is skipped."""
+        for number in range(1, 16):
+            self.workbench.put("task_events", number, "2026-12-19T06:00:00Z")
+
+        self.assertEqual(pull_resource(self.connection, self.client, "task_events", page_size=5), 15)
+
+        self.assertEqual(cursor_for(self.connection, "task_events"), ("2026-12-19T06:00:00Z", "15"))
+
+    def test_text_ids_still_order_as_text(self) -> None:
+        for name in ("BENCH-220", "BENCH-3", "BENCH-1000"):
+            self.workbench.put("tasks", name, "2026-12-19T06:00:00Z")
+
+        self.assertEqual(pull_resource(self.connection, self.client, "tasks", page_size=2), 3)
+
+        self.assertEqual(cursor_for(self.connection, "tasks"), ("2026-12-19T06:00:00Z", "BENCH-3"))
+        self.assertEqual(pull_resource(self.connection, self.client, "tasks", page_size=2), 0)
 
     def test_bad_page_stores_nothing_and_keeps_the_cursor(self) -> None:
         self.workbench.put("task_events", "e1", "2026-12-18T10:00:00Z")

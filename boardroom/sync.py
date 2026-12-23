@@ -9,6 +9,7 @@ an outbox and are posted back to Workbench as ask_resolved events on each run.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -23,6 +24,7 @@ DEFAULT_INTERVAL = 300.0
 PAGE_SIZE = 200
 MAX_PAGES_PER_RUN = 500
 ASK_RESOLVED = "ask_resolved"
+_INTEGER_ID = re.compile(r"-?[0-9]+")
 
 SYNC_SCHEMA = """
 CREATE TABLE IF NOT EXISTS workbench_records (
@@ -118,6 +120,21 @@ def list_records(connection: sqlite3.Connection, resource: str, limit: int) -> l
     return [json.loads(row[0]) for row in rows]
 
 
+def id_order(record_id: str) -> tuple[int, int, str]:
+    """Sort key for a stored id, matching Workbench's (updated_at, id) order.
+
+    Integer ids (stored as text, e.g. "12493") compare as integers, so "10" follows "9";
+    any other id (e.g. "BENCH-220") compares as text. See docs/workbench-sync.md.
+    """
+    if _INTEGER_ID.fullmatch(record_id):
+        return 0, int(record_id), record_id
+    return 1, 0, record_id
+
+
+def _order(key: tuple[str, str]) -> tuple[str, tuple[int, int, str]]:
+    return key[0], id_order(key[1])
+
+
 def _key(item: dict[str, Any]) -> tuple[str, str]:
     record_id = item.get("id")
     updated_at = item.get("updated_at")
@@ -144,8 +161,8 @@ def pull_resource(
         if not items:
             break
         keys = [_key(item) for item in items]
-        newest = max(keys)
-        if cursor is not None and newest <= cursor:
+        newest = max(keys, key=_order)
+        if cursor is not None and _order(newest) <= _order(cursor):
             break
         now = utc_now()
         with guard, connection:

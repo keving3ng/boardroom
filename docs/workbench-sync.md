@@ -21,6 +21,7 @@ Authorization: Bearer <token>
 ```
 
 - Items are ordered by `(updated_at, id)` ascending and only those strictly after the given pair are returned (keyset paging), so records sharing one `updated_at` are never skipped.
+- Id order within one `updated_at`: integer ids (for example task event `12493`) sort numerically, so `9` < `10` < `100`; text ids (for example `BENCH-220`) sort as text. Each resource uses one kind of id. `after_id` is sent as text either way (`after_id=9`), and Workbench compares it the way it orders that resource's ids. Boardroom stores ids as text and compares cursor ids with the same rule (`sync.id_order`: an id that is all digits, optionally signed, is compared as an integer), so a page whose ids cross a digit boundary is never mistaken for one older than the cursor (BOARDROOM-11).
 - `updated_at` is UTC ISO-8601 in one fixed format so it sorts as text.
 - Every item has an `id` and an `updated_at`. A page with an item missing either is rejected and the cursor stays put.
 
