@@ -112,11 +112,22 @@ def resolve_ask(connection: sqlite3.Connection, ask_id: str, fields: Any, partic
 
 
 def list_records(connection: sqlite3.Connection, resource: str, limit: int) -> list[dict[str, Any]]:
+    """Newest first: by updated_at, then by id in Workbench order (see id_order), at most limit records.
+
+    SQL can only order the text ids as text, so this loads every record at or after the
+    updated_at of the limit-th newest record (ties included), orders them here and cuts to limit.
+    """
+    oldest_shown = connection.execute(
+        "SELECT updated_at FROM workbench_records WHERE resource = ? ORDER BY updated_at DESC LIMIT 1 OFFSET ?",
+        (resource, limit - 1),
+    ).fetchone()
+    since = "" if oldest_shown is None else oldest_shown[0]
     rows = connection.execute(
-        "SELECT body FROM workbench_records WHERE resource = ? ORDER BY updated_at DESC, id DESC LIMIT ?",
-        (resource, limit),
+        "SELECT updated_at, id, body FROM workbench_records WHERE resource = ? AND updated_at >= ?",
+        (resource, since),
     ).fetchall()
-    return [json.loads(row[0]) for row in rows]
+    newest_first = sorted(rows, key=lambda row: _order((row[0], row[1])), reverse=True)
+    return [json.loads(row[2]) for row in newest_first[:limit]]
 
 
 def _key(item: dict[str, Any]) -> tuple[str, str]:
