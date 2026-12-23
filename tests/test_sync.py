@@ -17,6 +17,7 @@ from boardroom.sync import (
     cursor_for,
     ensure_sync_schema,
     flush_outbox,
+    list_records,
     pull_resource,
     queue_ask_resolved,
     record,
@@ -422,6 +423,19 @@ class IdOrderTest(unittest.TestCase):
 
         self.assertEqual(self.stored(), 2)
         self.assertEqual(cursor_for(self.connection, "tasks"), (SAME_TIME, "BENCH-30"))
+
+    def listed_ids(self, ids: list[Any], resource: str, limit: int) -> list[str]:
+        pull_resource(self.connection, KeysetPages(ids), resource)
+        return [str(item["id"]) for item in list_records(self.connection, resource, limit)]
+
+    def test_boardroom_12_integer_ids_at_one_updated_at_are_listed_by_number(self) -> None:
+        self.assertEqual(self.listed_ids([2, 9, 10, 15], "task_events", 10), ["15", "10", "9", "2"])
+
+    def test_boardroom_12_the_limit_keeps_the_numerically_newest_ids(self) -> None:
+        self.assertEqual(self.listed_ids([2, 9, 10, 15], "task_events", 2), ["15", "10"])
+
+    def test_text_ids_at_one_updated_at_keep_text_order_when_listed(self) -> None:
+        self.assertEqual(self.listed_ids(["BENCH-220", "BENCH-30"], "tasks", 10), ["BENCH-30", "BENCH-220"])
 
 
 class ConfigurationTest(unittest.TestCase):
