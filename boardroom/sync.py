@@ -9,6 +9,7 @@ an outbox and are posted back to Workbench as ask_resolved events on each run.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -126,6 +127,24 @@ def _key(item: dict[str, Any]) -> tuple[str, str]:
     return updated_at, str(record_id)
 
 
+INTEGER_ID = re.compile(r"-?[0-9]+")
+
+
+def id_order(record_id: str) -> tuple[int, int, str]:
+    """Order ids the way Workbench does: integer ids by number, before text ids, which sort as text.
+
+    Stored ids are text, so an id made only of digits (optionally signed) is read as an integer.
+    """
+    if INTEGER_ID.fullmatch(record_id):
+        return (0, int(record_id), "")
+    return (1, 0, record_id)
+
+
+def _order(key: tuple[str, str]) -> tuple[str, tuple[int, int, str]]:
+    updated_at, record_id = key
+    return updated_at, id_order(record_id)
+
+
 def pull_resource(
     connection: sqlite3.Connection,
     source: Source,
@@ -144,8 +163,8 @@ def pull_resource(
         if not items:
             break
         keys = [_key(item) for item in items]
-        newest = max(keys)
-        if cursor is not None and newest <= cursor:
+        newest = max(keys, key=_order)
+        if cursor is not None and _order(newest) <= _order(cursor):
             break
         now = utc_now()
         with guard, connection:
