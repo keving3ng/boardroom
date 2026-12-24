@@ -204,8 +204,10 @@ def _finding(raw: Any) -> dict[str, Any]:
             "first_seen": _time(raw.get("firstSeen"), "firstSeen", False),
             "last_seen": _time(raw.get("lastSeen"), "lastSeen", False),
             "resolved_at": _time(raw.get("resolvedAt"), "resolvedAt", False),
-            "reports": _count(raw.get("reports"), "reports"),
-            "recurrences": _count(raw.get("recurrences"), "recurrences"), "reopens": _count(raw.get("reopens"), "reopens"), "history": reports, "evidence": evidence}
+            "reports": _count(raw.get("reports"), f"finding {raw['id']}: reports"),
+            "recurrences": _count(raw.get("recurrences"), f"finding {raw['id']}: recurrences"),
+            "reopens": _count(raw.get("reopens"), f"finding {raw['id']}: reopens"),
+            "history": reports, "evidence": evidence}
 
 
 def ingest_findings(connection: sqlite3.Connection, body: Any, participant: str,
