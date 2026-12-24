@@ -89,6 +89,17 @@ class OversizedNumberTest(ServerCase):
     def test_a_body_nested_too_deeply_is_refused_with_an_answer(self) -> None:
         self.assertEqual(self.request("/decisions", b"[" * 60000)[0], 400)
 
+    def test_whole_numbers_too_large_to_store_are_refused_with_an_answer(self) -> None:
+        huge = 2**63
+        ask = {"question": "q", "workbench_ask_id": "ASK-1", "workbench_ask_version": huge}
+        self.assertEqual(self.post("/asks", ask)[0], 400)
+        for field in ("reports", "recurrences", "reopens"):
+            with self.subTest(field=field):
+                finding = {"id": "AF-0123456789", "state": "open", "category": "c", field: huge}
+                self.assertEqual(self.post("/process/audit-findings", {"findings": [finding]})[0], 400)
+        largest = {"id": "AF-0123456789", "state": "open", "category": "c", "reports": huge - 1}
+        self.assertEqual(self.post("/process/audit-findings", {"findings": [largest]})[0], 200)
+
     def test_ids_too_large_to_exist_are_not_found(self) -> None:
         huge = "9" * 30
         for path in (f"/okrs/{huge}/values", f"/asks/{huge}"):

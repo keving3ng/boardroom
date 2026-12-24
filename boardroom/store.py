@@ -56,6 +56,9 @@ METRIC_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 ATTRIBUTION_COLUMNS = {"decisions": "created_by", "okrs": "created_by", "okr_values": "recorded_by"}
 
 
+MAX_INTEGER = 2**63 - 1  # the largest whole number SQLite can store
+
+
 class InvalidInput(ValueError):
     pass
 

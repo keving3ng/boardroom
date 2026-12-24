@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from boardroom import okr_rules
-from boardroom.store import InvalidInput
+from boardroom.store import MAX_INTEGER, InvalidInput
 
 JOB = "process_review"
 WINDOW_DAYS = 30
@@ -171,8 +171,12 @@ def _short(value: Any, name: str) -> str:
     return value
 
 
-def _count(value: Any) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+def _count(value: Any, name: str) -> int | None:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        return None
+    if value > MAX_INTEGER:
+        raise InvalidInput(f"{name} is too large")
+    return value
 
 
 def _finding(raw: Any) -> dict[str, Any]:
@@ -200,8 +204,8 @@ def _finding(raw: Any) -> dict[str, Any]:
             "first_seen": _time(raw.get("firstSeen"), "firstSeen", False),
             "last_seen": _time(raw.get("lastSeen"), "lastSeen", False),
             "resolved_at": _time(raw.get("resolvedAt"), "resolvedAt", False),
-            "reports": _count(raw.get("reports")), "recurrences": _count(raw.get("recurrences")),
-            "reopens": _count(raw.get("reopens")), "history": reports, "evidence": evidence}
+            "reports": _count(raw.get("reports"), "reports"),
+            "recurrences": _count(raw.get("recurrences"), "recurrences"), "reopens": _count(raw.get("reopens"), "reopens"), "history": reports, "evidence": evidence}
 
 
 def ingest_findings(connection: sqlite3.Connection, body: Any, participant: str,

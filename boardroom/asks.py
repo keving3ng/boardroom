@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from boardroom import sync
-from boardroom.store import InvalidInput
+from boardroom.store import MAX_INTEGER, InvalidInput
 
 DEFAULT_TOPIC = "Boardroom"
 MAX_QUESTION = 300
@@ -79,7 +79,7 @@ def _version(fields: dict[str, Any], workbench_ask_id: str | None) -> int | None
     value = fields.get("workbench_ask_version")
     if value is None:
         return 1 if workbench_ask_id else None
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_INTEGER:
         raise InvalidInput("workbench_ask_version must be a whole number of 1 or more")
     if not workbench_ask_id:
         raise InvalidInput("workbench_ask_version needs workbench_ask_id")

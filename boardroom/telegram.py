@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from boardroom import asks
-from boardroom.store import InvalidInput
+from boardroom.store import MAX_INTEGER, InvalidInput
 
 TOKEN_FILE_ENV = "BOARDROOM_TELEGRAM_TOKEN_FILE"
 CHAT_ID_ENV = "BOARDROOM_TELEGRAM_CHAT_ID"
@@ -47,7 +47,6 @@ REFUSED_STATUSES = (400, 403)
 MAX_EDIT_REFUSALS = 5
 # Seconds to wait after the first, second, ... failed edit in a row; the last one repeats.
 EDIT_RETRY_DELAYS = (0, 30, 120, 600)
-MAX_ASK_ID = 2**63 - 1  # the largest id SQLite can hold
 # Three asks with the longest question and detail stay under Telegram's 4096-character limit.
 SUMMARY_ASKS_SHOWN = 3
 SUMMARY_DETAIL_SHOWN = 250
@@ -265,7 +264,7 @@ def parse_callback(data: Any) -> tuple[int, str] | None:
     ask_id, _, action = rest.partition(":")
     if prefix != CALLBACK_PREFIX or not ask_id.isdecimal() or action not in asks.ACTIONS:
         return None
-    return (int(ask_id), action) if int(ask_id) <= MAX_ASK_ID else None
+    return (int(ask_id), action) if int(ask_id) <= MAX_INTEGER else None
 
 
 class Bot:
