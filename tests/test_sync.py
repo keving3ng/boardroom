@@ -316,7 +316,7 @@ class AskResolvedTest(SyncTestCase):
         self.assertEqual(flush_outbox(self.connection, self.client), 0)
 
         self.assertEqual(self.resolve_posts(), 1)
-        self.assertEqual(log, "workbench refused ask BR-4: HTTP 403; not retrying\n")
+        self.assertEqual(log, "workbench refused ask 'BR-4': HTTP 403; not retrying\n")
         sent_at, failed_at, error = self.connection.execute(
             "SELECT sent_at, failed_at, last_error FROM workbench_outbox").fetchone()
         self.assertIsNone(sent_at)
@@ -324,8 +324,15 @@ class AskResolvedTest(SyncTestCase):
         self.assertIn("403", error)
         self.assertEqual(sync_status(self.connection)["outbox_pending"], 0)
 
+    def test_an_ask_id_with_a_line_break_cannot_add_a_log_line(self) -> None:
+        queue_ask_resolved(self.connection, "BR-8\nworkbench refused ask BR-9", 1, "approved", "111")
+        self.workbench.resolve_status = 403
+
+        self.assertEqual(self.flush_twice(),
+                         "workbench refused ask 'BR-8\\nworkbench refused ask BR-9': HTTP 403; not retrying\n")
+
     def test_a_transient_status_is_sent_again(self) -> None:
-        for status in (408, 429, 500, 503):
+        for status in (401, 408, 429, 500, 503):
             with self.subTest(status=status):
                 self.connection.execute("DELETE FROM workbench_outbox")
                 self.workbench.requests.clear()

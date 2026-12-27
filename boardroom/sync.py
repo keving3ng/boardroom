@@ -26,7 +26,7 @@ MAX_PAGES_PER_RUN = 500
 ASK_RESOLVED = "ask_resolved"
 ID_COLLATION = "workbench_id"
 CLIENT_ERROR_STATUSES = range(400, 500)
-RETRYABLE_CLIENT_STATUSES = (408, 429)
+RETRYABLE_CLIENT_STATUSES = (401, 408, 429)
 
 SYNC_SCHEMA = """
 CREATE TABLE IF NOT EXISTS workbench_records (
@@ -255,7 +255,7 @@ def flush_outbox(connection: sqlite3.Connection, source: Source, lock: threading
                     (str(error), utc_now() if refused else None, row_id),
                 )
             if refused:
-                print(f"workbench refused ask {event['ask_id']}: HTTP {error.status}; not retrying", file=sys.stderr)
+                print(f"workbench refused ask {event['ask_id']!r}: HTTP {error.status}; not retrying", file=sys.stderr)
             continue
         with guard, connection:
             connection.execute(
