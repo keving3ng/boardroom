@@ -17,11 +17,12 @@ import sqlite3
 import sys
 from typing import Any
 
-from boardroom import store
+from boardroom import model_settings, store
 
 WRITE = "boardroom_write"
 APPROVE = "boardroom_approve"
-CAPABILITIES = (WRITE, APPROVE)
+MODELS = "model_settings"
+CAPABILITIES = (WRITE, APPROVE, MODELS)
 TOKEN_PREFIX = "br_"
 
 
@@ -51,6 +52,8 @@ def mint(connection: sqlite3.Connection, participant: str, capabilities: list[st
     """Create the participant if needed and return a new token. The token is only ever returned here."""
     name = _participant_name(participant)
     granted = _capabilities(capabilities)
+    if MODELS in granted and name != model_settings.OWNER:
+        raise store.InvalidInput(f"only {model_settings.OWNER} may hold {MODELS}")
     token = TOKEN_PREFIX + secrets.token_urlsafe(32)
     now = store._now()
     with connection:

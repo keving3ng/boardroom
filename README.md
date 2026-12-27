@@ -22,6 +22,8 @@ Every route except the health checks and the `/okr` page shell needs `Authorizat
 - `POST /process/audit-findings` with Bullpen's `/api/audit-findings` view (`{"findings": [...]}`): stores finding ids, states, dates and evidence ids (never titles); posting it again changes nothing. `GET /process/baselines`: each process-review series' 30-day baseline, trend and whether a target can be proposed yet. See [docs/process-okrs.md](docs/process-okrs.md).
 - `POST /restarts` with `service`, `started_at`, `start_event`, optional `ready_at` and `end_event`: a runner or controller restart, for the time-to-recover OKR.
 - `POST /asks` with `question`, optional `detail`, `topic` (default `Boardroom`) and `workbench_ask_id` (with `workbench_ask_version`, default 1); `GET /asks?status=open`, `GET /asks/{id}`: Ask records. The Boardroom Telegram bot posts each ask into its Boardroom topic with Approve and Reject buttons; only the approver's Telegram id can decide. See [docs/telegram-asks.md](docs/telegram-asks.md).
+- `GET /model-settings`: the model chosen for each role, the allowed choices and recent changes. Any live token.
+- `POST /model-settings` with `role`, `model`, `base_revision`, and `POST /model-settings/undo` with `base_revision`: only the participant `kevin` holding `model_settings`. A stale `base_revision` answers 409.
 - `GET /telegram/status`: whether the bot is on, its topics, asks waiting to be posted, last poll and last error.
 - `POST /asks/{ask_id}/resolve` with `resolution`: needs `boardroom_approve`. Does not decide asks yet: it always answers 409 and changes nothing. Answer in Telegram.
 

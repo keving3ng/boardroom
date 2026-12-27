@@ -12,7 +12,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from boardroom import asks, charts, collectors, process_review, store, sync, telegram, tokens, workbench
+from boardroom import asks, charts, collectors, model_settings, process_review, store, sync, telegram, tokens, workbench
 
 DATABASE_ENV = store.DATABASE_ENV
 PORT_ENV = "BOARDROOM_PORT"
@@ -115,6 +115,8 @@ def make_handler(
                 self.respond(OK, lambda: self.read(lambda: locked(asks.get_ask, ask_id)))
             elif path == "/process/baselines":
                 self.respond(OK, lambda: self.read(lambda: locked(process_review.baselines, charts.SERIES)))
+            elif path == "/model-settings":
+                self.respond(OK, lambda: self.read(lambda: locked(model_settings.current_settings)))
             elif path == "/telegram/status":
                 self.respond(OK, lambda: self.read(lambda: locked(telegram.telegram_status, bot)))
             else:
@@ -137,6 +139,10 @@ def make_handler(
                 self.respond(OK, lambda: self.write(collectors.record_restart))
             elif path == "/process/audit-findings":
                 self.respond(OK, lambda: self.write(process_review.ingest_findings))
+            elif path == "/model-settings":
+                self.respond(OK, lambda: self.write_as_owner(model_settings.change_model))
+            elif path == "/model-settings/undo":
+                self.respond(OK, lambda: self.write_as_owner(model_settings.undo_change))
             elif ask:
                 self.respond(CONFLICT, lambda: self.write(refuse_web_decision, tokens.APPROVE))
             else:
@@ -162,6 +168,12 @@ def make_handler(
             caller = self.authorize(capability)
             return locked(action, self.read_json(), caller["participant"])
 
+        def write_as_owner(self, action: Callable[[sqlite3.Connection, Any, str], Any]) -> Any:
+            if self.authorize(tokens.MODELS)["participant"] != model_settings.OWNER:
+                self.close_connection = True
+                raise BadRequest(FORBIDDEN, "only the owner may change model settings")
+            return self.write(action, tokens.MODELS)
+
         def respond(self, status: int, action: Callable[[], Any]) -> None:
             try:
                 self.send_json(status, action())
@@ -171,6 +183,8 @@ def make_handler(
                 self.send_json(BAD_REQUEST, {"error": str(error)})
             except store.UnknownOkr:
                 self.send_json(NOT_FOUND, {"error": "okr_not_found"})
+            except (model_settings.StaleRevision, model_settings.NothingToUndo) as error:
+                self.send_json(CONFLICT, {"error": str(error)})
             except asks.UnknownAsk:
                 self.send_json(NOT_FOUND, {"error": "ask_not_found"})
 
@@ -264,6 +278,7 @@ def build_server(database: str, port: int, environ: dict[str, str] | None = None
     collectors.ensure_collector_schema(connection)
     process_review.ensure_process_schema(connection)
     asks.ensure_ask_schema(connection)
+    model_settings.ensure_model_schema(connection)
     telegram.ensure_telegram_schema(connection)
     lock = threading.Lock()
     scheduler = None
