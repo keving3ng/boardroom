@@ -15,7 +15,9 @@ The live release is a skeleton: `/healthz`, `/readyz` and a database holding one
 - BOARDROOM-11: integer Workbench ids are compared by number in the sync cursor.
 - BOARDROOM-12: `/workbench/<resource>` lists integer ids by number. A `workbench_id` SQLite collation, registered on the connection, orders them, with the limit applied in SQL. The collation is not stored in the database file.
 
-`Dockerfile` and `keg.json` are unchanged.
+- BOARDROOM-18: model settings per role (`/model-settings`), changed only by the owner.
+
+`Dockerfile` now keeps the database in `/data/boardroom-v2.db`. `keg.json` is unchanged.
 
 ## Known limits of asks in this release
 
@@ -38,12 +40,8 @@ Tested locally: a database built with 7a40010b's `store.py` was opened by this v
 
 ## Backup: not needed
 
-No separate backup is needed before the deploy. The database upgrade has been accepted with its known risk: nothing backs this database up today, and rolling back means starting empty.
-
-Running 7a40010b again on a database this version has opened fails readiness. Its `/readyz` requires version `1`, and its `INSERT OR IGNORE` leaves the `4` in place. Tested locally: `/healthz` returned 200 and `/readyz` returned 503.
+The new version writes to a new file and leaves the skeleton's `/data/boardroom.db` alone.
 
 ## Rollback
 
-Redeploy 7a40010b (commit `605d1ca`) with a new, empty database file.
-
-What is lost: everything written after the deploy, which is minted tokens, decisions, OKRs and their values, synced Workbench records, sync cursors, the outbox, collector history, audit findings, asks and Telegram state.
+Roll back to the live release. It opens its own `/data/boardroom.db`, so it starts healthy. Anything written after the deploy stays in `/data/boardroom-v2.db` and is picked up again by the next deploy.
