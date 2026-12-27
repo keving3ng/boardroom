@@ -38,7 +38,7 @@ class FakeWorkbench:
 
     GET /api/boardroom/sync?cursor=&limit= returns tasks changed after the cursor (by updated_at, then id),
     new events (by id) and new runs (by recorded_at, agent, run_key), the next cursor and `more`.
-    POST /api/boardroom/asks/{id}/resolve takes {"version", "outcome", "approver"}.
+    POST /api/boardroom/asks/{id}/resolve takes {"version", "outcome", "approver", "telegram_user_id"}.
     Every other path is a 404, as in Workbench.
     """
 
@@ -271,7 +271,8 @@ class AskResolvedTest(SyncTestCase):
         self.assertEqual(flush_outbox(self.connection, self.client), 0)
 
         self.assertEqual(self.workbench.resolutions,
-                         [("BR-12", {"version": 2, "outcome": "approved", "approver": "111"})])
+                         [("BR-12", {"version": 2, "outcome": "approved", "approver": "111",
+                                     "telegram_user_id": "111"})])
         self.assertEqual([path for method, path, _ in self.workbench.requests if method == "POST"],
                          ["/api/boardroom/asks/BR-12/resolve"])
 

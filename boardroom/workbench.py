@@ -60,6 +60,7 @@ class WorkbenchClient:
         payload: dict[str, Any] = {"version": version, "outcome": outcome}
         if approver:
             payload["approver"] = approver
+            payload["telegram_user_id"] = approver
         self._request("POST", RESOLVE_PATH.format(ask_id=urllib.parse.quote(ask_id, safe="")), payload)
 
     def _request(self, method: str, path: str, payload: dict[str, Any] | None) -> Any:

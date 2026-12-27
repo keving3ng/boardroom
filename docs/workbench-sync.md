@@ -41,12 +41,13 @@ Write back:
 ```
 POST /api/boardroom/asks/<workbench_ask_id>/resolve
 Authorization: Bearer <token with boardroom_approve>
-{"version": <workbench_ask_version>, "outcome": "approved" | "rejected", "approver": "<approver's Telegram id>"}
+{"version": <workbench_ask_version>, "outcome": "approved" | "rejected", "approver": "<approver's Telegram id>", "telegram_user_id": "<the same id>"}
 -> 200
 ```
 
 - The version is the Workbench ask's version, given as `workbench_ask_version` when the ask is created in Boardroom (default 1). A stale version is a 409 in Workbench.
 - `approver` is stored by Workbench only as the caller reports it (BENCH-308).
+- With a token, Workbench accepts a resolution only when `telegram_user_id` matches its `WORKBENCH_KEVIN_TELEGRAM_ID`; without it the answer is 403. `approver` does not replace it.
 - A 4xx answer other than 408 and 429 is a refusal: the outbox row gets `failed_at` and `last_error`, one line with the ask id and status code is logged, and it is not sent again. A 408, 429, 5xx, timeout or connection error is retried on the next run.
 
 ## How it runs
