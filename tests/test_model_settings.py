@@ -38,7 +38,7 @@ class ModelSettingsTest(ServerCase):
         cases = [
             ({"role": "nobody", "model": "opus", "base_revision": 0}, 400),
             ({"role": "leon", "model": "fable", "base_revision": 0}, 400),
-            ({"role": "leftover", "model": "opus", "base_revision": 0}, 400),
+            ({"role": "chatgpt_implementer", "model": "opus", "base_revision": 0}, 400),
             ({"role": "leon", "model": "sonnet"}, 400),
             ({"role": "leon", "model": "sonnet", "base_revision": 7}, 409),
         ]

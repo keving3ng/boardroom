@@ -6,7 +6,7 @@ from boardroom import store
 
 OWNER = "kevin"
 CLAUDE_MODELS = ("opus", "sonnet", "haiku")
-CODEX_MODELS = ("gpt-6.3-astra",)
+CODEX_MODELS = ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna")
 ROLES: dict[str, tuple[str, tuple[str, ...]]] = {
     "ticket_default": ("opus", CLAUDE_MODELS),
     "ticket_small": ("sonnet", CLAUDE_MODELS),
@@ -18,7 +18,8 @@ ROLES: dict[str, tuple[str, tuple[str, ...]]] = {
     "router": ("haiku", CLAUDE_MODELS),
     "reports": ("sonnet", CLAUDE_MODELS),
     "blog": ("sonnet", CLAUDE_MODELS),
-    "leftover": ("gpt-6.3-astra", CODEX_MODELS),
+    "chatgpt_advisor": ("gpt-6.3-astra", CODEX_MODELS),
+    "chatgpt_implementer": ("gpt-6.3-astra", CODEX_MODELS),
 }
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS model_setting_revisions (
