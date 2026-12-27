@@ -41,19 +41,20 @@ Write back:
 ```
 POST /api/boardroom/asks/<workbench_ask_id>/resolve
 Authorization: Bearer <token with boardroom_approve>
-{"version": <workbench_ask_version>, "outcome": "approved" | "rejected", "telegram_user_id": "<approver's Telegram id>"}
+{"version": <workbench_ask_version>, "outcome": "approved" | "rejected", "approver": "<approver's Telegram id>"}
 -> 200
 ```
 
 - The version is the Workbench ask's version, given as `workbench_ask_version` when the ask is created in Boardroom (default 1). A stale version is a 409 in Workbench.
-- With a token, Workbench accepts only an approval whose `telegram_user_id` matches its `WORKBENCH_KEVIN_TELEGRAM_ID`; a rejection from a token is refused (403) and stays in the outbox with its error.
+- `approver` is stored by Workbench only as the caller reports it (BENCH-308).
+- A 4xx answer other than 408 and 429 is a refusal: the outbox row gets `failed_at` and `last_error`, one line with the ask id and status code is logged, and it is not sent again. A 408, 429, 5xx, timeout or connection error is retried on the next run.
 
 ## How it runs
 
 - The feed cursor lives in `sync_feed`. Records land in `workbench_records` keyed by `(resource, id)`; a newer version replaces an older one, an older one replayed later does not.
 - Each page's records and the returned cursor commit in one transaction, so a crash re-fetches a page rather than skipping it. A page with a record missing its id or time stores nothing and keeps the cursor.
 - A failed pull does not stop the outbox from being sent; each run is logged in `sync_runs`.
-- `queue_ask_resolved` puts a resolution in `workbench_outbox`, in the same transaction as the decision; every run posts pending events and keeps failed ones for the next run.
+- `queue_ask_resolved` puts a resolution in `workbench_outbox`, in the same transaction as the decision; every run posts pending events and keeps the ones that hit a transient error for the next run.
 - Workbench requests run without holding the database lock, so a slow Workbench never stalls the Boardroom API; the lock is taken only to read a cursor and to store a page.
 - A decision made in Telegram queues a resolution when the ask has a `workbench_ask_id`. `POST /asks/{ask_id}/resolve` queues nothing: it answers 409.
 - `GET /sync/status` shows the feed cursor, the last run and how many events are waiting to be sent. `GET /workbench/{resource}` lists synced records. Both need a Boardroom token.

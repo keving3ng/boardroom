@@ -1,4 +1,6 @@
 import base64
+import contextlib
+import io
 import json
 import tempfile
 import threading
@@ -21,6 +23,7 @@ from boardroom.sync import (
     list_records,
     pull_feed,
     queue_ask_resolved,
+    sync_status,
     record,
     sync_once,
 )
@@ -35,7 +38,7 @@ class FakeWorkbench:
 
     GET /api/boardroom/sync?cursor=&limit= returns tasks changed after the cursor (by updated_at, then id),
     new events (by id) and new runs (by recorded_at, agent, run_key), the next cursor and `more`.
-    POST /api/boardroom/asks/{id}/resolve takes {"version", "outcome", "telegram_user_id"}.
+    POST /api/boardroom/asks/{id}/resolve takes {"version", "outcome", "approver"}.
     Every other path is a 404, as in Workbench.
     """
 
@@ -46,7 +49,7 @@ class FakeWorkbench:
         self.resolutions: list[tuple[str, dict[str, Any]]] = []
         self.requests: list[tuple[str, str, str | None]] = []
         self.issued: list[str] = []
-        self.fail_resolve = False
+        self.resolve_status: int | None = None
         self.lock = threading.Lock()
         fake = self
 
@@ -72,8 +75,8 @@ class FakeWorkbench:
                 if len(parts) != 6 or parts[1:4] != ["api", "boardroom", "asks"] or parts[5] != "resolve":
                     self.reply(404, {"error": "Not found"})
                     return
-                if fake.fail_resolve:
-                    self.reply(503, {"error": "unavailable"})
+                if fake.resolve_status:
+                    self.reply(fake.resolve_status, {"error": "not accepted"})
                     return
                 fake.resolutions.append((urllib.parse.unquote(parts[4]), body))
                 self.reply(200, {"id": "BR-1", "kind": "ask_resolution"})
@@ -268,7 +271,7 @@ class AskResolvedTest(SyncTestCase):
         self.assertEqual(flush_outbox(self.connection, self.client), 0)
 
         self.assertEqual(self.workbench.resolutions,
-                         [("BR-12", {"version": 2, "outcome": "approved", "telegram_user_id": "111"})])
+                         [("BR-12", {"version": 2, "outcome": "approved", "approver": "111"})])
         self.assertEqual([path for method, path, _ in self.workbench.requests if method == "POST"],
                          ["/api/boardroom/asks/BR-12/resolve"])
 
@@ -281,7 +284,7 @@ class AskResolvedTest(SyncTestCase):
 
     def test_failed_post_is_retried_on_the_next_run(self) -> None:
         queue_ask_resolved(self.connection, "BR-2", 1, "approved", "111")
-        self.workbench.fail_resolve = True
+        self.workbench.resolve_status = 503
 
         self.assertEqual(flush_outbox(self.connection, self.client), 0)
         attempts, error = self.connection.execute("SELECT attempts, last_error FROM workbench_outbox").fetchone()
@@ -289,9 +292,58 @@ class AskResolvedTest(SyncTestCase):
         self.assertIn("503", error)
         self.assertNotIn(TOKEN, error)
 
-        self.workbench.fail_resolve = False
+        self.workbench.resolve_status = None
         self.assertEqual(flush_outbox(self.connection, self.client), 1)
         self.assertEqual([ask_id for ask_id, _ in self.workbench.resolutions], ["BR-2"])
+
+    def resolve_posts(self) -> int:
+        return sum(1 for method, _, _ in self.workbench.requests if method == "POST")
+
+    def flush_twice(self) -> str:
+        log = io.StringIO()
+        with contextlib.redirect_stderr(log):
+            self.assertEqual(flush_outbox(self.connection, self.client), 0)
+            self.assertEqual(flush_outbox(self.connection, self.client), 0)
+        return "".join(line for line in log.getvalue().splitlines(keepends=True) if "workbench refused" in line)
+
+    def test_a_refusal_is_sent_once_logged_once_and_left_alone(self) -> None:
+        queue_ask_resolved(self.connection, "BR-4", 1, "approved", "111")
+        self.workbench.resolve_status = 403
+
+        log = self.flush_twice()
+        self.workbench.resolve_status = None
+        self.assertEqual(flush_outbox(self.connection, self.client), 0)
+
+        self.assertEqual(self.resolve_posts(), 1)
+        self.assertEqual(log, "workbench refused ask BR-4: HTTP 403; not retrying\n")
+        sent_at, failed_at, error = self.connection.execute(
+            "SELECT sent_at, failed_at, last_error FROM workbench_outbox").fetchone()
+        self.assertIsNone(sent_at)
+        self.assertIsNotNone(failed_at)
+        self.assertIn("403", error)
+        self.assertEqual(sync_status(self.connection)["outbox_pending"], 0)
+
+    def test_a_transient_status_is_sent_again(self) -> None:
+        for status in (408, 429, 500, 503):
+            with self.subTest(status=status):
+                self.connection.execute("DELETE FROM workbench_outbox")
+                self.workbench.requests.clear()
+                queue_ask_resolved(self.connection, "BR-5", 1, "approved", "111")
+                self.workbench.resolve_status = status
+
+                self.assertEqual(self.flush_twice(), "")
+
+                self.assertEqual(self.resolve_posts(), 2)
+                self.assertEqual(sync_status(self.connection)["outbox_pending"], 1)
+
+    def test_an_outbox_created_before_failed_rows_existed_gains_the_column(self) -> None:
+        self.connection.execute("ALTER TABLE workbench_outbox DROP COLUMN failed_at")
+        queue_ask_resolved(self.connection, "BR-6", 1, "approved", "111")
+
+        ensure_sync_schema(self.connection)
+        ensure_sync_schema(self.connection)
+
+        self.assertEqual(flush_outbox(self.connection, self.client), 1)
 
     def test_an_event_queued_before_this_change_is_still_sent(self) -> None:
         old = {"ask_id": "BR-3", "resolution": "approved", "resolved_by": "kevin", "resolved_at": "2026-12-19T06:00:00Z"}

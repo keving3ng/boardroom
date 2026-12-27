@@ -25,6 +25,10 @@ RESOURCES = ("tasks", "usage", "task_events", "run_metrics", "mcp_calls", "auth_
 class WorkbenchError(Exception):
     """A Workbench request failed. The message never contains the token."""
 
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
 
 class WorkbenchClient:
     def __init__(self, base_url: str, token: str | None = None, timeout: float = DEFAULT_TIMEOUT) -> None:
@@ -52,10 +56,10 @@ class WorkbenchClient:
             raise WorkbenchError("sync: more is not true or false")
         return body
 
-    def resolve_ask(self, ask_id: str, version: int, outcome: str, telegram_user_id: str | None) -> None:
+    def resolve_ask(self, ask_id: str, version: int, outcome: str, approver: str | None) -> None:
         payload: dict[str, Any] = {"version": version, "outcome": outcome}
-        if telegram_user_id:
-            payload["telegram_user_id"] = telegram_user_id
+        if approver:
+            payload["approver"] = approver
         self._request("POST", RESOLVE_PATH.format(ask_id=urllib.parse.quote(ask_id, safe="")), payload)
 
     def _request(self, method: str, path: str, payload: dict[str, Any] | None) -> Any:
@@ -70,7 +74,7 @@ class WorkbenchClient:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 raw = response.read()
         except urllib.error.HTTPError as error:
-            raise WorkbenchError(f"{method} {path.split('?')[0]}: HTTP {error.code}") from None
+            raise WorkbenchError(f"{method} {path.split('?')[0]}: HTTP {error.code}", error.code) from None
         except (urllib.error.URLError, OSError) as error:
             reason = getattr(error, "reason", error)
             raise WorkbenchError(f"{method} {path.split('?')[0]}: {type(reason).__name__}") from None

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -24,6 +25,8 @@ PAGE_SIZE = 200
 MAX_PAGES_PER_RUN = 500
 ASK_RESOLVED = "ask_resolved"
 ID_COLLATION = "workbench_id"
+CLIENT_ERROR_STATUSES = range(400, 500)
+RETRYABLE_CLIENT_STATUSES = (408, 429)
 
 SYNC_SCHEMA = """
 CREATE TABLE IF NOT EXISTS workbench_records (
@@ -55,7 +58,8 @@ CREATE TABLE IF NOT EXISTS workbench_outbox (
     created_at TEXT NOT NULL,
     sent_at TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
-    last_error TEXT
+    last_error TEXT,
+    failed_at TEXT
 );
 """
 
@@ -63,7 +67,7 @@ CREATE TABLE IF NOT EXISTS workbench_outbox (
 class Source(Protocol):
     def changes(self, cursor: str | None, limit: int) -> dict[str, Any]: ...
 
-    def resolve_ask(self, ask_id: str, version: int, outcome: str, telegram_user_id: str | None) -> None: ...
+    def resolve_ask(self, ask_id: str, version: int, outcome: str, approver: str | None) -> None: ...
 
 
 def utc_now() -> str:
@@ -74,7 +78,18 @@ def ensure_sync_schema(connection: sqlite3.Connection) -> None:
     """Create the sync tables and register the id collation; the collation lives on the connection, not in the file."""
     connection.create_collation(ID_COLLATION, compare_ids)
     connection.executescript(SYNC_SCHEMA)
+    add_outbox_failed_at(connection)
     connection.commit()
+
+
+def add_outbox_failed_at(connection: sqlite3.Connection) -> None:
+    columns = [row[1] for row in connection.execute("PRAGMA table_info(workbench_outbox)")]
+    if "failed_at" not in columns:
+        connection.execute("ALTER TABLE workbench_outbox ADD COLUMN failed_at TEXT")
+
+
+def is_refusal(error: WorkbenchError) -> bool:
+    return error.status in CLIENT_ERROR_STATUSES and error.status not in RETRYABLE_CLIENT_STATUSES
 
 
 def feed_cursor(connection: sqlite3.Connection) -> str | None:
@@ -222,7 +237,7 @@ def flush_outbox(connection: sqlite3.Connection, source: Source, lock: threading
     sent = 0
     with guard:
         rows = connection.execute(
-            "SELECT id, kind, payload FROM workbench_outbox WHERE sent_at IS NULL ORDER BY id"
+            "SELECT id, kind, payload FROM workbench_outbox WHERE sent_at IS NULL AND failed_at IS NULL ORDER BY id"
         ).fetchall()
     for row_id, kind, payload in rows:
         if kind != ASK_RESOLVED:
@@ -233,11 +248,14 @@ def flush_outbox(connection: sqlite3.Connection, source: Source, lock: threading
         try:
             source.resolve_ask(event["ask_id"], event.get("version") or 1, outcome, event.get("telegram_user_id"))
         except WorkbenchError as error:
+            refused = is_refusal(error)
             with guard, connection:
                 connection.execute(
-                    "UPDATE workbench_outbox SET attempts = attempts + 1, last_error = ? WHERE id = ?",
-                    (str(error), row_id),
+                    "UPDATE workbench_outbox SET attempts = attempts + 1, last_error = ?, failed_at = ? WHERE id = ?",
+                    (str(error), utc_now() if refused else None, row_id),
                 )
+            if refused:
+                print(f"workbench refused ask {event['ask_id']}: HTTP {error.status}; not retrying", file=sys.stderr)
             continue
         with guard, connection:
             connection.execute(
@@ -277,7 +295,7 @@ def sync_status(connection: sqlite3.Connection) -> dict[str, Any]:
     last = connection.execute(
         "SELECT started_at, finished_at, status, records FROM sync_runs ORDER BY id DESC LIMIT 1"
     ).fetchone()
-    pending = connection.execute("SELECT COUNT(*) FROM workbench_outbox WHERE sent_at IS NULL").fetchone()[0]
+    pending = connection.execute("SELECT COUNT(*) FROM workbench_outbox WHERE sent_at IS NULL AND failed_at IS NULL").fetchone()[0]
     last_run = None
     if last is not None:
         last_run = {"started_at": last[0], "finished_at": last[1], "status": last[2], "records": last[3]}
