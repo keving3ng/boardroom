@@ -1,4 +1,9 @@
+import hashlib
+import json
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from boardroom import store, tokens
 from tests.test_server import ServerCase
@@ -11,8 +16,6 @@ class ModelSettingsTest(ServerCase):
         self.agent = tokens.mint(self.server.connection, "bullpen", [tokens.WRITE, tokens.APPROVE])["token"]
 
     def change(self, body: dict[str, object], token: str, path: str = "/model-settings") -> tuple[int, dict]:
-        import json
-
         return self.request(path, json.dumps(body).encode("utf-8"), token)
 
     def test_agent_tokens_read_but_cannot_change(self) -> None:
@@ -21,6 +24,16 @@ class ModelSettingsTest(ServerCase):
         self.assertEqual(self.change(body, self.agent)[0], 403)
         self.assertEqual(self.change({"base_revision": 0}, self.agent, "/model-settings/undo")[0], 403)
         self.assertEqual(self.get("/model-settings")[1]["revision"], 0)
+
+    def test_the_key_matching_the_shipped_fingerprint_is_the_owner(self) -> None:
+        key = "br_made-up-owner-key"
+        with tempfile.TemporaryDirectory() as directory:
+            fingerprint = Path(directory) / "owner_key.sha256"
+            fingerprint.write_text(hashlib.sha256(key.encode()).hexdigest() + "\n")
+            with mock.patch.object(tokens, "OWNER_KEY_FILE", fingerprint):
+                body = {"role": "leon", "model": "haiku", "base_revision": 0}
+                self.assertEqual(self.change(body, key)[0], 200)
+                self.assertEqual(self.change(body, "br_another-key")[0], 401)
 
     def test_only_the_owner_can_be_given_the_capability(self) -> None:
         with self.assertRaises(store.InvalidInput):

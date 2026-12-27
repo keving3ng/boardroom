@@ -15,6 +15,7 @@ import os
 import secrets
 import sqlite3
 import sys
+from pathlib import Path
 from typing import Any
 
 from boardroom import model_settings, store
@@ -24,6 +25,7 @@ APPROVE = "boardroom_approve"
 MODELS = "model_settings"
 CAPABILITIES = (WRITE, APPROVE, MODELS)
 TOKEN_PREFIX = "br_"
+OWNER_KEY_FILE = Path(__file__).with_name("owner_key.sha256")
 
 
 class UnknownToken(LookupError):
@@ -68,10 +70,18 @@ def mint(connection: sqlite3.Connection, participant: str, capabilities: list[st
     return {"id": cursor.lastrowid, "participant": name, "capabilities": granted, "token": token}
 
 
+def _is_owner_key(token: str) -> bool:
+    if not OWNER_KEY_FILE.is_file():
+        return False
+    return secrets.compare_digest(_hash(token), OWNER_KEY_FILE.read_text(encoding="ascii").strip())
+
+
 def authenticate(connection: sqlite3.Connection, token: str) -> dict[str, Any] | None:
     """Return the participant and capabilities for a live Boardroom token, or None."""
     if not token.startswith(TOKEN_PREFIX):
         return None
+    if _is_owner_key(token):
+        return {"token_id": None, "participant": model_settings.OWNER, "capabilities": [MODELS]}
     row = connection.execute(
         "SELECT tokens.id, participants.name, tokens.capabilities FROM tokens "
         "JOIN participants ON participants.id = tokens.participant_id "
