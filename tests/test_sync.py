@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from boardroom import tokens
+from boardroom import sync, tokens
 from boardroom.server import build_server
 from boardroom.store import open_store
 from boardroom.sync import (
@@ -368,6 +368,19 @@ class AskResolvedTest(SyncTestCase):
         self.assertEqual(flush_outbox(self.connection, self.client), 1)
 
         self.assertEqual(self.workbench.resolutions, [("BR-3", {"version": 1, "outcome": "approved"})])
+
+
+class UnshownDecisionTest(SyncTestCase):
+    def test_a_decision_queued_without_the_question_shown_is_never_sent(self) -> None:
+        self.connection.execute(
+            "INSERT INTO workbench_outbox (kind, payload, created_at) VALUES (?, ?, ?)",
+            (sync.ASK_RESOLVED, json.dumps({"ask_id": "BR-3", "version": 1, "outcome": "approved",
+                                            "boardroom_ask_id": 1}), "2026-12-01T00:00:00Z"),
+        )
+        sync.ensure_sync_schema(self.connection)
+        sync.sync_once(self.connection, self.client)
+        self.assertEqual(self.workbench.resolutions, [])
+        self.assertEqual(sync.refused_resolution(self.connection, 1)["error"], sync.UNSHOWN_ERROR)
 
 
 class ResendTest(SyncTestCase):

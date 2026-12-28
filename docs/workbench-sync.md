@@ -59,5 +59,5 @@ Authorization: Bearer <token with boardroom_approve>
 - A failed pull does not stop the outbox from being sent; each run is logged in `sync_runs`.
 - `queue_ask_resolved` puts a resolution in `workbench_outbox`, in the same transaction as the decision; every run posts pending events and keeps the ones that hit a transient error for the next run.
 - Workbench requests run without holding the database lock, so a slow Workbench never stalls the Boardroom API; the lock is taken only to read a cursor and to store a page.
-- A decision made in Telegram queues a resolution when the ask has a `workbench_ask_id`. `POST /asks/{ask_id}/resolve` queues nothing: it answers 409.
+- A decision made in Telegram queues a resolution when the ask has a `workbench_ask_id`, which happens only after the message showed Workbench's own question (see [telegram-asks.md](telegram-asks.md)). `POST /asks/{ask_id}/resolve` queues nothing: it answers 409.
 - `GET /sync/status` shows the feed cursor, the last run and how many events are waiting to be sent. `GET /workbench/{resource}` lists synced records. Both need a Boardroom token.

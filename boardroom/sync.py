@@ -26,6 +26,7 @@ PAGE_SIZE = 200
 MAX_PAGES_PER_RUN = 500
 ASK_RESOLVED = "ask_resolved"
 ID_COLLATION = "workbench_id"
+UNSHOWN_ERROR = "not sent: decided before Boardroom showed the Workbench question"
 CLIENT_ERROR_STATUSES = range(400, 500)
 RETRYABLE_CLIENT_STATUSES = (401, 408, 429)
 RESENDABLE_STATUSES = (404, 409)
@@ -98,7 +99,17 @@ def ensure_sync_schema(connection: sqlite3.Connection) -> None:
     connection.create_collation(ID_COLLATION, compare_ids)
     connection.executescript(SYNC_SCHEMA)
     add_outbox_columns(connection)
+    refuse_unshown_resolutions(connection)
     connection.commit()
+
+
+def refuse_unshown_resolutions(connection: sqlite3.Connection) -> None:
+    """A decision queued without the Workbench question having been shown is never sent."""
+    connection.execute(
+        "UPDATE workbench_outbox SET failed_at = ?, last_error = ? WHERE kind = ? AND sent_at IS NULL "
+        "AND failed_at IS NULL AND json_extract(payload, '$.question_shown') IS NOT 1",
+        (utc_now(), UNSHOWN_ERROR, ASK_RESOLVED),
+    )
 
 
 def add_outbox_columns(connection: sqlite3.Connection) -> None:
@@ -136,7 +147,8 @@ def queue_ask_resolved(
 ) -> int:
     """Put the resolution in the outbox. The caller owns the transaction, so it is saved with the decision or not at all."""
     payload = {"ask_id": ask_id, "version": version, "outcome": outcome, "telegram_user_id": telegram_user_id,
-               "resolved_by": resolved_by, "resolved_at": utc_now(), "boardroom_ask_id": boardroom_ask_id}
+               "resolved_by": resolved_by, "resolved_at": utc_now(), "boardroom_ask_id": boardroom_ask_id,
+               "question_shown": True}
     cursor = connection.execute(
         "INSERT INTO workbench_outbox (kind, payload, created_at) VALUES (?, ?, ?)",
         (ASK_RESOLVED, json.dumps(payload), payload["resolved_at"]),

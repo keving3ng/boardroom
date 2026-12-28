@@ -294,7 +294,7 @@ def build_server(database: str, port: int, environ: dict[str, str] | None = None
         scheduler = sync.SyncScheduler(connection, client, interval, lock, report_sync_error)
     jobs = collectors.jobs_from_environment(environ, workbench_on=client is not None)
     collector_scheduler = collectors.CollectorScheduler(connection, lock, jobs, collectors.webhook_notifier(environ))
-    bot = telegram.bot_from_environment(environ, connection, lock)
+    bot = telegram.bot_from_environment(environ, connection, lock, client)
     server = BoardroomServer(("0.0.0.0", port), make_handler(connection, lock, bot))
     server.connection = connection
     server.sync_scheduler = scheduler

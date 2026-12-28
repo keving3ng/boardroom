@@ -10,6 +10,7 @@ from typing import Any
 from unittest import mock
 
 from boardroom import asks, sync, telegram, tokens
+from boardroom import workbench as workbench_client
 from boardroom.server import build_server
 from boardroom.workbench import WorkbenchClient
 from tests.test_server import ServerCase
@@ -118,6 +119,9 @@ class TelegramServerCase(ServerCase):
         self.server = build_server(":memory:", 0, self.environ)
         self.port = self.server.server_address[1]
         self.bot = self.server.telegram_bot
+        self.workbench = FakeWorkbench()
+        self.addCleanup(self.workbench.close)
+        self.bot.source = WorkbenchClient(self.workbench.url, TOKEN, timeout=5)
         self.token = tokens.mint(self.server.connection, "chief-of-staff", [tokens.WRITE])["token"]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -125,6 +129,18 @@ class TelegramServerCase(ServerCase):
         status, ask = self.post("/asks", {"question": "Ship the Boardroom bot?", **fields})
         self.assertEqual(status, 201)
         return ask
+
+    def listed(self, ask_id: str, version: int = 1, **body: Any) -> None:
+        question = {"what": "Spend $40 on the new disk?", "why": "The array is nearly full.",
+                    "default_action": "Nothing is bought.", "version": version, **body}
+        self.workbench.open_asks.append({"id": ask_id, "created_by": "leon", "body": question})
+
+    def linked_ask(self, workbench_ask_id: str, **fields: Any) -> dict[str, Any]:
+        self.listed(workbench_ask_id, fields.get("workbench_ask_version", 1))
+        return self.ask(workbench_ask_id=workbench_ask_id, **fields)
+
+    def posted_message(self, ask_id: int) -> int:
+        return self.get(f"/asks/{ask_id}")[1]["message_id"]
 
 
 class SimulatedCrash(BaseException):
@@ -139,6 +155,8 @@ class CrashDuringPressTest(TelegramServerCase):
         self.database = os.path.join(directory.name, "boardroom.sqlite3")
 
     def test_crash_before_the_workbench_update_is_queued_does_not_lose_it(self) -> None:
+        self.listed("ASK-42")
+        self.environ[workbench_client.URL_ENV] = self.workbench.url
         first = build_server(self.database, 0, self.environ)
         first.telegram_bot.post_pending()
         ask = asks.create_ask(first.connection, {"question": "Ship?", "workbench_ask_id": "ASK-42"}, "bullpen")
@@ -262,6 +280,15 @@ class FirstStartBacklogTest(TelegramServerCase):
         _, alone = self.api.called("sendMessage")
         self.assertEqual(alone["text"], telegram.ask_text(later))
         self.assertEqual(self.summary_edits(), [])
+
+    def test_a_linked_ask_waiting_at_first_start_is_not_put_in_the_summary(self) -> None:
+        linked = self.linked_ask("ASK-8", question="Rename a log file?")
+        self.ask(question="An unlinked one?")
+        self.bot.run_once(0)
+        self.bot.run_once(0)
+        summary, single = [sent["text"] for sent in self.api.called("sendMessage")]
+        self.assertNotIn(f"#{linked['id']}", summary)
+        self.assertIn("Workbench ask ASK-8", single)
 
     def test_restart_with_the_same_database_sends_no_old_ask_again(self) -> None:
         directory = tempfile.TemporaryDirectory()
@@ -599,7 +626,7 @@ class AskThroughTelegramTest(TelegramServerCase):
         self.assertEqual(self.get("/telegram/status")[1]["asks_waiting_to_post"], 0)
 
     def test_approving_a_workbench_ask_queues_ask_resolved(self) -> None:
-        ask = self.ask(workbench_ask_id="ASK-42")
+        ask = self.linked_ask("ASK-42")
         self.bot.run_once(0)
         self.api.press(ask["id"], "approve", KEVIN)
         self.bot.run_once(0)
@@ -610,7 +637,7 @@ class AskThroughTelegramTest(TelegramServerCase):
                           payload["resolved_by"]), ("ASK-42", 1, "approved", str(KEVIN), "kevin"))
 
     def test_a_workbench_ask_version_is_kept_and_sent_with_the_resolution(self) -> None:
-        ask = self.ask(workbench_ask_id="ASK-43", workbench_ask_version=3)
+        ask = self.linked_ask("ASK-43", workbench_ask_version=3)
         self.assertEqual(ask["workbench_ask_version"], 3)
         self.bot.run_once(0)
         self.api.press(ask["id"], "reject", KEVIN)
@@ -625,9 +652,9 @@ class AskThroughTelegramTest(TelegramServerCase):
         for count, status in enumerate((403, 404, 409), start=1):
             with self.subTest(status=status):
                 workbench.resolve_status = status
-                ask = self.ask(workbench_ask_id=f"ASK-{status}")
+                ask = self.linked_ask(f"ASK-{status}")
                 self.bot.run_once(0)
-                self.api.press(ask["id"], "approve", KEVIN)
+                self.api.press(ask["id"], "approve", KEVIN, message_id=self.posted_message(ask["id"]))
                 self.bot.run_once(0)
                 self.assertIsNone(self.get(f"/asks/{ask['id']}")[1]["delivery"])
                 with contextlib.redirect_stderr(io.StringIO()):
@@ -644,7 +671,11 @@ class AskThroughTelegramTest(TelegramServerCase):
         client = WorkbenchClient(workbench.url, TOKEN, timeout=5)
         workbench.open_asks = [{"id": "ASK-7", "body": {"version": 1}}]
         workbench.resolve_status = 409
+        self.bot.source = None
         ask = self.ask(workbench_ask_id="ASK-7")
+        self.bot.source = client
+        workbench.open_asks = [{"id": "ASK-7", "created_by": "leon", "body": {
+            "version": 1, "what": "Ship?", "why": "Ready.", "default_action": "Wait."}}]
         self.bot.run_once(0)
         self.api.press(ask["id"], "approve", KEVIN)
         self.bot.run_once(0)
@@ -656,6 +687,68 @@ class AskThroughTelegramTest(TelegramServerCase):
             sync.sync_once(self.server.connection, client)
         self.assertEqual(workbench.resolutions, [])
         self.assertEqual(self.get(f"/asks/{ask['id']}")[1]["delivery"]["state"], "refused")
+
+    def test_a_linked_ask_shows_the_workbench_question_and_not_the_callers_text(self) -> None:
+        ask = self.linked_ask("ASK-9", question="Rename a log file?", detail="Harmless.")
+        self.bot.run_once(0)
+        sent = self.api.called("sendMessage")[-1]["text"]
+        for expected in ("Workbench ask ASK-9, version 1", "> Spend $40 on the new disk?",
+                         "> The array is nearly full.", "> Nothing is bought."):
+            self.assertIn(expected, sent)
+        self.assertNotIn("Rename a log file?", sent)
+        self.assertNotIn("Harmless.", sent)
+        self.api.press(ask["id"], "approve", KEVIN, message_id=self.posted_message(ask["id"]))
+        self.bot.run_once(0)
+        self.assertEqual(self.get(f"/asks/{ask['id']}")[1]["status"], "approved")
+        self.assertTrue(self.api.called("editMessageText")[-1]["text"].startswith(sent))
+
+    def test_a_linked_ask_is_held_until_its_question_can_be_shown_whole(self) -> None:
+        question = {"what": "Ship?", "why": "Ready.", "default_action": "Wait.", "version": 1}
+        cases = {
+            "not listed": [],
+            "other version": [{**question, "version": 2}],
+            "own options": [{**question, "question": True}],
+            "unreadable": [{**question, "what": "\u200b"}],
+            "too long": [{**question, "why": "x" * telegram.QUESTION_UNITS_LIMIT}],
+        }
+        ask = self.ask(workbench_ask_id="ASK-5")
+        for name, bodies in cases.items():
+            with self.subTest(name), contextlib.redirect_stderr(io.StringIO()):
+                self.workbench.open_asks = [{"id": "ASK-5", "created_by": "leon", "body": body} for body in bodies]
+                self.bot.run_once(0)
+                self.assertEqual(self.api.called("sendMessage"), [])
+                self.assertIsNotNone(self.get(f"/asks/{ask['id']}")[1]["post_error"])
+        self.workbench.open_asks_status = 503
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.bot.run_once(0)
+        self.assertEqual(self.api.called("sendMessage"), [])
+        self.assertEqual(self.get("/telegram/status")[1]["asks_waiting_to_post"], 1)
+        self.workbench.open_asks_status = 200
+        self.listed("ASK-5")
+        self.workbench.open_asks = self.workbench.open_asks[-1:]
+        self.bot.run_once(0)
+        self.assertEqual(len(self.api.called("sendMessage")), 1)
+
+    def test_a_press_on_a_message_without_the_question_decides_nothing(self) -> None:
+        self.bot.source = None
+        ask = self.ask(workbench_ask_id="ASK-6")
+        asks.mark_posted(self.server.connection, ask["id"], CHAT, 77, 400)
+        for action in ("approve", "reject"):
+            self.api.press(ask["id"], action, KEVIN, message_id=400)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.bot.run_once(0)
+        self.assertEqual(self.get(f"/asks/{ask['id']}")[1]["status"], "open")
+        self.assertTrue(self.api.called("answerCallbackQuery")[-1]["show_alert"])
+        self.bot.source = WorkbenchClient(self.workbench.url, TOKEN, timeout=5)
+        self.listed("ASK-6")
+        self.bot.run_once(0)
+        self.assertIn("> Spend $40", self.api.called("sendMessage")[-1]["text"])
+        self.api.press(ask["id"], "approve", KEVIN, message_id=400)
+        self.bot.run_once(0)
+        record = self.get(f"/asks/{ask['id']}")[1]
+        self.assertEqual(record["status"], "open")
+        self.assertEqual({press["outcome"] for press in record["presses"]}, {"not_shown"})
+        self.assertEqual(self.server.connection.execute("SELECT COUNT(*) FROM workbench_outbox").fetchone()[0], 0)
 
     def test_bot_thread_posts_and_records_approval(self) -> None:
         self.bot.poll_timeout = 0

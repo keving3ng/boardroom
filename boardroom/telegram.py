@@ -4,6 +4,9 @@ Boardroom has its own bot (separate from the Leon and Bullpen bots). It creates 
 in the configured forum group, posts each new ask with Approve and Reject buttons, and long-polls
 for button presses. Only a press from the configured approver's Telegram id resolves an ask.
 
+An ask linked to a Workbench ask is posted with the question Boardroom reads from Workbench, never the
+caller's own text, and is held back while that question cannot be read and shown whole.
+
 Asks that already exist when the bot first starts share one summary message, which is edited in place as
 they are decided. Only asks created after that are posted one by one.
 
@@ -26,6 +29,7 @@ from typing import Any, Callable, Protocol
 
 from boardroom import asks
 from boardroom.store import MAX_INTEGER, InvalidInput
+from boardroom.workbench import WorkbenchError
 
 TOKEN_FILE_ENV = "BOARDROOM_TELEGRAM_TOKEN_FILE"
 CHAT_ID_ENV = "BOARDROOM_TELEGRAM_CHAT_ID"
@@ -52,6 +56,9 @@ SUMMARY_ASKS_SHOWN = 3
 SUMMARY_DETAIL_SHOWN = 250
 # With the longest question and author, a quoted detail this long stays under the same limit, decision line included.
 QUOTE_UNITS_SHOWN = 3200
+# A Workbench question is shown whole or not at all; this leaves room for the decision line.
+QUESTION_UNITS_LIMIT = 3900
+QUESTION_FIELDS = (("what", "Question"), ("why", "Why"), ("default_action", "If there is no answer"))
 NO_VISIBLE_TEXT = "(no visible text)"
 BLANK_CHARACTERS = "\u115f\u1160\u2800\u3164\uffa0"  # Python calls these printable, but they show as blanks
 LABELS = {asks.APPROVED: "Approved", asks.REJECTED: "Rejected"}
@@ -77,6 +84,14 @@ class TelegramError(Exception):
     def __init__(self, message: str, status: int | None = None) -> None:
         super().__init__(message)
         self.status = status
+
+
+class Unshowable(Exception):
+    """The Workbench question cannot be shown, so there is nothing to approve yet."""
+
+
+class AskSource(Protocol):
+    def open_asks(self) -> list[dict[str, Any]]: ...
 
 
 class Api(Protocol):
@@ -192,6 +207,8 @@ def forget_topic(connection: sqlite3.Connection, chat_id: str, name: str) -> Non
 
 
 def ask_text(ask: dict[str, Any]) -> str:
+    if ask.get("workbench_shown"):
+        return ask["workbench_shown"]
     parts = [f"Ask #{ask['id']}: {one_line(ask['question'])}"]
     if ask["detail"]:
         parts.append(f"Details:\n{quoted(ask['detail'])}")
@@ -210,9 +227,43 @@ def buttons(ask_id: int) -> dict[str, Any]:
     return {"inline_keyboard": [button_row(ask_id)]}
 
 
+def question_text(ask: dict[str, Any], listed: list[dict[str, Any]]) -> str:
+    """Workbench's own question for a linked ask, whole, matched by ask id and version."""
+    version = ask["workbench_ask_version"] or 1
+    question = next(
+        (item for item in listed
+         if item["id"] == ask["workbench_ask_id"] and item["body"].get("version") == version),
+        None,
+    )
+    if question is None:
+        raise Unshowable("Workbench does not list this ask at this version as open")
+    body = question["body"]
+    if body.get("question") is True:
+        raise Unshowable("this Workbench question has its own options, which Approve and Reject cannot answer")
+    parts = [f"Ask #{ask['id']}: Workbench ask {one_line(ask['workbench_ask_id'])}, version {version}"]
+    for field, heading in QUESTION_FIELDS:
+        value = body.get(field)
+        if not isinstance(value, str) or not visible_text(value):
+            raise Unshowable(f"the Workbench ask has no readable {field}")
+        parts.append(f"{heading}:\n{quote_lines(value)}")
+    parts.append(f"Sent to Boardroom by {one_line(ask['created_by'])}")
+    text = "\n\n".join(parts)
+    if utf16_units(text) > QUESTION_UNITS_LIMIT:
+        raise Unshowable("the Workbench question is too long to show whole in one message")
+    return text
+
+
+def utf16_units(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2  # Telegram counts UTF-16 units, two bytes each
+
+
+def quote_lines(text: str) -> str:
+    return "\n".join(f"> {visible_text(line)}".rstrip() for line in text.splitlines())
+
+
 def quoted(text: str) -> str:
     """Every line of the text behind "> ", so none can pass for the bot's own. A cut is marked outside the quote."""
-    block = "\n".join(f"> {visible_text(line)}".rstrip() for line in text.splitlines())
+    block = quote_lines(text)
     units = block.encode("utf-16-le")  # Telegram counts UTF-16 units, two bytes each
     if len(units) <= QUOTE_UNITS_SHOWN * 2:
         return block
@@ -243,7 +294,7 @@ def summary_entry(ask: dict[str, Any]) -> str:
 
 def summary_message(backlog: list[dict[str, Any]]) -> dict[str, Any]:
     """Text and buttons of the summary: the counts, then the oldest open asks. Later ones move up as these close."""
-    still_open = [ask for ask in backlog if ask["status"] == asks.OPEN]
+    still_open = [ask for ask in backlog if ask["status"] == asks.OPEN and not ask.get("workbench_ask_id")]
     approved = sum(ask["status"] == asks.APPROVED for ask in backlog)
     rejected = sum(ask["status"] == asks.REJECTED for ask in backlog)
     shown = still_open[:SUMMARY_ASKS_SHOWN]
@@ -278,8 +329,10 @@ class Bot:
         approver_name: str = DEFAULT_APPROVER_NAME,
         poll_timeout: int = DEFAULT_POLL_TIMEOUT,
         report: Callable[[str], None] | None = None,
+        source: AskSource | None = None,
     ) -> None:
         self.connection = connection
+        self.source = source
         self.lock = lock
         self.api = api
         self.chat_id = str(chat_id)
@@ -322,7 +375,7 @@ class Bot:
 
     def post_backlog_summary(self) -> int:
         """First start: every ask already waiting goes into one message. A failed send is retried next round."""
-        backlog = self.locked(asks.unposted)
+        backlog = [ask for ask in self.locked(asks.unposted) if not ask["workbench_ask_id"]]
         if not backlog:
             self.locked(set_state, BACKLOG_KEY, NO_BACKLOG)
             return 0
@@ -375,16 +428,33 @@ class Bot:
 
     def post_new_asks(self) -> int:
         posted = 0
-        for ask in self.locked(asks.unposted):
+        pending = self.locked(asks.unposted)
+        listed: list[dict[str, Any]] = []
+        unread = None
+        if any(ask["workbench_ask_id"] for ask in pending):
+            try:
+                listed = self.open_questions()
+            except WorkbenchError as error:
+                unread = f"Workbench could not be read: {error}"
+        for ask in pending:
+            shown = None
+            if ask["workbench_ask_id"]:
+                try:
+                    if unread:
+                        raise Unshowable(unread)
+                    shown = question_text(ask, listed)
+                except Unshowable as reason:
+                    self.hold(ask, str(reason))
+                    continue
             try:
                 thread = self.topic(ask["topic"])
                 message = self.api.call("sendMessage", {
                     "chat_id": self.chat_id,
                     "message_thread_id": thread,
-                    "text": ask_text(ask),
+                    "text": shown or ask_text(ask),
                     "reply_markup": buttons(ask["id"]),
                 })
-                self.locked(asks.mark_posted, ask["id"], self.chat_id, thread, int(message["message_id"]))
+                self.locked(asks.mark_posted, ask["id"], self.chat_id, thread, int(message["message_id"]), shown)
                 posted += 1
             except (TelegramError, KeyError, TypeError, ValueError) as error:
                 if TOPIC_GONE in str(error):
@@ -392,6 +462,17 @@ class Bot:
                 self.locked(asks.mark_post_failed, ask["id"], str(error))
                 self.report(f"telegram post of ask {ask['id']} failed: {error}")
         return posted
+
+    def open_questions(self) -> list[dict[str, Any]]:
+        if self.source is None:
+            raise WorkbenchError("no Workbench address is set")
+        return self.source.open_asks()
+
+    def hold(self, ask: dict[str, Any], reason: str) -> None:
+        if ask["post_error"] == reason:
+            return
+        self.locked(asks.mark_held, ask["id"], reason)
+        self.report(f"telegram post of ask {ask['id']} held: {reason}")
 
     def poll(self, timeout: int | None = None) -> int:
         timeout = self.poll_timeout if timeout is None else timeout
@@ -434,12 +515,17 @@ class Bot:
             return [("answerCallbackQuery", {**answer, "text": "This button is not for Boardroom."})]
         ask_id, action = parsed
         try:
-            result = asks.press(connection, ask_id, action, sender, self.approver_id, self.approver_name)
+            pressed = message.get("message_id")
+            result = asks.press(connection, ask_id, action, sender, self.approver_id, self.approver_name,
+                                None if pressed is None else (self.chat_id, pressed))
         except (asks.UnknownAsk, InvalidInput):
             return [("answerCallbackQuery", {**answer, "text": "Unknown ask."})]
         ask = result["ask"]
         if result["outcome"] == "not_approver":
             return [("answerCallbackQuery", {**answer, "text": "Only Kevin can approve asks.", "show_alert": True})]
+        if result["outcome"] == "not_shown":
+            text = "Not recorded: this message did not show the Workbench question. Use the one that does."
+            return [("answerCallbackQuery", {**answer, "text": text, "show_alert": True})]
         label = LABELS[ask["status"]]
         text = f"Already {label.lower()}." if result["outcome"] == "already_resolved" else f"{label}."
         answered = ("answerCallbackQuery", {**answer, "text": text})
@@ -485,7 +571,7 @@ def telegram_status(connection: sqlite3.Connection, bot: Bot | None) -> dict[str
         {"name": name, "message_thread_id": thread}
         for name, thread in connection.execute("SELECT name, message_thread_id FROM telegram_topics ORDER BY name")
     ]
-    pending = connection.execute("SELECT COUNT(*) FROM asks WHERE posted_at IS NULL").fetchone()[0]
+    pending = len(asks.unposted(connection))
     return {
         "enabled": bot is not None,
         "approver_set": bool(bot and bot.approver_id),
@@ -497,7 +583,10 @@ def telegram_status(connection: sqlite3.Connection, bot: Bot | None) -> dict[str
 
 
 def bot_from_environment(
-    environ: dict[str, str], connection: sqlite3.Connection, lock: threading.Lock
+    environ: dict[str, str],
+    connection: sqlite3.Connection,
+    lock: threading.Lock,
+    source: AskSource | None = None,
 ) -> Bot | None:
     token_file = environ.get(TOKEN_FILE_ENV)
     if not token_file:
@@ -518,4 +607,5 @@ def bot_from_environment(
         approver_id,
         environ.get(APPROVER_NAME_ENV, "").strip() or DEFAULT_APPROVER_NAME,
         int(environ.get(POLL_TIMEOUT_ENV, DEFAULT_POLL_TIMEOUT)),
+        source=source,
     )
