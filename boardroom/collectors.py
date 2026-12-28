@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from boardroom import github, okr_rules, process_review
+from boardroom import ci_runs, github, okr_rules, process_review
 from boardroom.store import InvalidInput
 
 INTERVAL_ENV = "BOARDROOM_COLLECT_INTERVAL"
@@ -117,6 +117,7 @@ def iso(moment: datetime) -> str:
 
 def ensure_collector_schema(connection: sqlite3.Connection) -> None:
     connection.executescript(COLLECTOR_SCHEMA)
+    connection.executescript(ci_runs.SCHEMA)
     connection.commit()
 
 
@@ -377,11 +378,12 @@ def github_job(client: github.GitHubClient, repos: list[str], label: str, max_ru
                     jobs.append(job)
                     if okr_rules.needs_annotations(job, label):
                         annotations[job.get("id")] = client.annotations(repo, job["id"])
+        ci_runs.remember(read, runs, client.pulls, now)
         return (okr_rules.pickup_rows(jobs, label, days)
                 + okr_rules.peak_queue_rows(jobs, label, max_runners, now, days)
                 + okr_rules.runner_success_rows(jobs, annotations, label, days)
                 + okr_rules.minutes_share_rows(jobs, label, days)
-                + okr_rules.ci_per_pr_rows(runs, days))
+                + ci_runs.rows(read, since, days, now))
 
     return Job(GITHUB_ACTIONS, interval, collect)
 

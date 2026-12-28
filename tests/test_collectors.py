@@ -196,6 +196,9 @@ class FakeGitHub:
     def jobs(self, repo, run_id):
         return self._jobs
 
+    def pulls(self, repo, head):
+        return []
+
     def annotations(self, repo, job_id):
         self.annotation_calls.append(job_id)
         return []

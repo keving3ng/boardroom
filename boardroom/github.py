@@ -74,6 +74,13 @@ class GitHubClient:
     def jobs(self, repo: str, run_id: Any) -> list[dict[str, Any]]:
         return self._pages(f"repos/{repo}/actions/runs/{run_id}/jobs", "jobs", {"filter": "all"})
 
+    def pulls(self, repo: str, head: str) -> list[dict[str, Any]] | None:
+        """Every PR, open or closed, from the branch `head` (owner:branch); None when GitHub will not say."""
+        try:
+            return self._pages(f"repos/{repo}/pulls", None, {"head": head, "state": "all"})
+        except GitHubError:
+            return None
+
     def annotations(self, repo: str, job_id: Any) -> list[str] | None:
         try:
             items = self._pages(f"repos/{repo}/check-runs/{job_id}/annotations", None, {})

@@ -21,6 +21,15 @@ Each value carries a `detail` object with the counts behind it and the rule text
 
 To show a series on an OKR, create the OKR with `"metric": "<series>"`; every run then also writes the day's value into that OKR's `okr_values` (recorded by `collector:<job>`). Days with nothing to measure are kept in `metric_values` with a null value and are not copied to the OKR.
 
+### CI time per PR
+
+GitHub is asked only for the last 7 days of runs, so this series is computed from stored runs instead (`ci_pr_runs`, `boardroom/ci_runs.py`). The store only gains history, so a day restated later never sees less than it did before, and each PR counts once, on the UTC day it first went green.
+
+- A run's PR is the newest PR of its branch created no later than the run, from the pulls API. The run's own `pull_requests` is only a fallback, used the first time the run is seen: GitHub lists the PRs open now, so it empties on merge and names the wrong PR once a branch is reused. A stored number is never replaced.
+- The lookup needs the token to have read access to pull requests. Without it the job still works. A run with no number then joins the PR of the same commit, else that of the previous run on its branch, else (after 7 days without a run) a new PR. In that mode a branch reused within 7 days can count two PRs as one.
+- A run stored as green stays as it was, and a run created on a later day than the one a commit went green on does not change that commit.
+- Days collected after they ended, before the store existed, keep the value they had.
+
 ## Heartbeats and alerts
 
 - Each job has a heartbeat row in `collector_jobs` (last start, last finish, last success, status, error, rows) and one row per run in `collector_runs`.
@@ -34,7 +43,7 @@ To show a series on an OKR, create the OKR with `"metric": "<series>"`; every ru
 | Variable | Meaning | Default |
 | --- | --- | --- |
 | `BOARDROOM_COLLECT_INTERVAL` | Seconds between runs of each job. | `3600` |
-| `GITHUB_TOKEN_FILE` | File holding the read-only GitHub token (from the vault, `kv/services/boardroom/<name>`). The `github_actions` job is off when unset. Never logged. | unset |
+| `GITHUB_TOKEN_FILE` | File holding the read-only GitHub token (Actions, checks and pull requests; from the vault, `kv/services/boardroom/<name>`). The `github_actions` job is off when unset. Never logged. | unset |
 | `BOARDROOM_GITHUB_REPOS` | Comma-separated `owner/repo` list the runners serve. Required with the token. | unset |
 | `BOARDROOM_RUNNER_LABEL` | The self-hosted runner label to measure. Required with the token. | unset |
 | `BOARDROOM_MAX_RUNNERS` | Runner slots; peak means all of them are busy while a job waits. | `16` |

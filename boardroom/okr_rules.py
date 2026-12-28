@@ -49,12 +49,15 @@ MINUTES_SHARE_RULE = (
     "job minutes (runner label, GitHub-hosted and other self-hosted), by UTC day the job finished."
 )
 GREEN_CONCLUSIONS = ("success", "skipped", "neutral")
+BRANCH_REUSED_AFTER = timedelta(days=7)
 CI_PER_PR_RULE = (
     "Per pull request: from the first push (the first pull_request workflow run created for the PR) to the "
     "moment every workflow run on one head commit had finished green (success, skipped or neutral; a re-run "
-    "that passes counts when it finishes). PRs that never went green are left out. Day = UTC day the PR "
-    "went green. Only runs created in the window are seen, so a PR first pushed before it counts from its "
-    "first run inside the window."
+    "that passes counts when it finishes). Runs created on a later UTC day than the one a commit went green on "
+    "do not change it. PRs that never went green are left out. Each PR counts once, on the UTC day it first "
+    "went green. Runs are stored as they are seen, so a PR first pushed before collection started counts from "
+    "its first stored run. A run whose PR number GitHub does not give belongs to the PR of the previous run on "
+    "its branch, or to a new PR after 7 days without a run."
 )
 PEAK_RULE = (
     "Peak: every runner slot is busy, i.e. runner-label jobs in progress (GitHub started_at to completed_at) "
@@ -218,29 +221,60 @@ def minutes_share_rows(jobs: Iterable[dict[str, Any]], label: str, days: list[st
     return rows
 
 
-def _push_to_green(heads: dict[str, dict[str, Any]]) -> tuple[datetime, float] | None:
-    green = [head["last"] for head in heads.values() if head["ok"]]
+def _green_at(head: list[dict[str, Any]]) -> datetime | None:
+    """When every run on one commit had finished green; runs from a day after that do not count. In created order."""
+    last = head[0]["updated"]
+    for run in head:
+        if day_of(run["created"]) > day_of(last):
+            break
+        if not run["ok"]:
+            return None
+        last = max(last, run["updated"])
+    return last
+
+
+def _push_to_green(runs: list[dict[str, Any]]) -> tuple[datetime, float] | None:
+    heads: dict[str, list[dict[str, Any]]] = {}
+    for run in runs:
+        heads.setdefault(run["sha"], []).append(run)
+    green = [moment for moment in map(_green_at, heads.values()) if moment is not None]
     if not green:
         return None
-    first_push, first_green = min(head["first"] for head in heads.values()), min(green)
+    first_push, first_green = min(run["created"] for run in runs), min(green)
     return first_green, (first_green - first_push).total_seconds() / 60
 
 
-def ci_per_pr_rows(runs: Iterable[tuple[str, dict[str, Any]]], days: list[str]) -> list[dict[str, Any]]:
-    prs: dict[str, dict[str, dict[str, Any]]] = {}
+def _runs_by_pr(runs: Iterable[tuple[str, dict[str, Any]]]) -> list[list[dict[str, Any]]]:
+    """Group pull_request runs by PR: by number, else by commit, else by branch while it stays in use."""
+    branches: dict[tuple[str, Any], list[dict[str, Any]]] = {}
     for repo, run in runs:
         created, updated = parse_time(run.get("created_at")), parse_time(run.get("updated_at"))
         if run.get("event") != "pull_request" or created is None or updated is None or not run.get("head_sha"):
             continue
-        numbers = [pr.get("number") for pr in run.get("pull_requests") or []]
-        key = f"{repo}#{numbers[0]}" if numbers else f"{repo}@{run.get('head_branch')}"
-        head = prs.setdefault(key, {}).setdefault(run["head_sha"], {"first": created, "last": updated, "ok": True})
-        head["first"] = min(head["first"], created)
-        head["last"] = max(head["last"], updated)
-        head["ok"] = head["ok"] and run.get("status") in (None, "completed") and run.get("conclusion") in GREEN_CONCLUSIONS
+        ok = run.get("status") in (None, "completed") and run.get("conclusion") in GREEN_CONCLUSIONS
+        number = next((pr.get("number") for pr in run.get("pull_requests") or []), None)
+        branches.setdefault((repo, run.get("head_branch")), []).append(
+            {"sha": run["head_sha"], "created": created, "updated": updated, "ok": ok, "number": number})
+    prs: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    for (repo, branch), found in branches.items():
+        found.sort(key=lambda run: run["created"])
+        number_by_sha = {run["sha"]: run["number"] for run in reversed(found) if run["number"] is not None}
+        key, previous = None, None
+        for run in found:
+            number = run["number"] if run["number"] is not None else number_by_sha.get(run["sha"])
+            if number is not None:
+                key = (repo, number)
+            elif previous is None or run["created"] - previous > BRANCH_REUSED_AFTER:
+                key = (repo, branch, run["created"])
+            previous = run["created"]
+            prs.setdefault(key, []).append(run)
+    return [sorted(found, key=lambda run: run["created"]) for found in prs.values()]
+
+
+def ci_per_pr_rows(runs: Iterable[tuple[str, dict[str, Any]]], days: list[str]) -> list[dict[str, Any]]:
     by_day: dict[str, list[float]] = {}
-    for heads in prs.values():
-        result = _push_to_green(heads)
+    for pr_runs in _runs_by_pr(runs):
+        result = _push_to_green(pr_runs)
         if result:
             by_day.setdefault(day_of(result[0]), []).append(result[1])
     rows = []
