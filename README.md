@@ -48,7 +48,7 @@ Put a minted token straight into the vault; never paste it into a ticket, chat o
 Cut-over from Workbench tokens (done by hand, in this order):
 
 1. Mint `chief-of-staff` (`boardroom_write`) and `bullpen` (`boardroom_write boardroom_approve`) in the live Boardroom and put each token in the vault.
-2. Point Chief of Staff and Bullpen at Boardroom with their new tokens and check `GET /whoami` returns their participant.
-3. Revoke their old Workbench tokens in Workbench. Boardroom already refuses Workbench tokens on every route except the health checks, the `/okr` and `/models` page shells and `GET /model-settings`.
+2. Point Chief of Staff and Bullpen at Boardroom with their new tokens and check `GET /whoami` returns their participant. Chief of Staff runs inside Bullpen, so this needs a Bullpen change first: on 2026-12-28 Bullpen only read `/model-settings` here and still sent asks and decisions to Workbench.
+3. Only after step 2 works, take the Boardroom capabilities away from their old Workbench tokens. Do not leave Bullpen without a Workbench token: it still needs one for tickets. Boardroom already refuses Workbench tokens on every route except the health checks, the `/okr` and `/models` page shells and `GET /model-settings`.
 
 Run tests with `python3 -m unittest discover -s tests`. Before adding or cutting a test, read [docs/test-value-review.md](docs/test-value-review.md): name the failure it catches, cite existing coverage first, prove a new test red/green. The suite has no size or count cap; do not add one.
