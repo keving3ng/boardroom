@@ -1,8 +1,8 @@
 """Ask records: a question for Kevin that the Boardroom Telegram bot posts into a Boardroom topic.
 
 An ask is created open. The bot posts it with Approve and Reject buttons and stores where it landed.
-Only a press from the configured approver's Telegram id resolves it; every press, refused ones too,
-is kept in ask_presses. An ask linked to a Workbench ask can be decided only on the message that showed
+Only a press from the configured approver's Telegram id, or the owner on the web route, resolves it; every
+press and web decision, refused ones too, is kept in ask_presses with where it came from (via). An ask linked to a Workbench ask can be decided only on the message that showed
 Workbench's own question (kept in workbench_shown). When an ask carries a workbench_ask_id, its resolution is also queued as an
 resolution for the Workbench sync to post to POST /api/boardroom/asks/{id}/resolve, with the
 Workbench ask's version (workbench_ask_version, default 1) and the approver's Telegram id.
@@ -25,6 +25,9 @@ OPEN = "open"
 APPROVED = "approved"
 REJECTED = "rejected"
 ACTIONS = {"approve": APPROVED, "reject": REJECTED}
+VIA_TELEGRAM = "telegram"
+VIA_WEB = "web"
+PRIVATE_COLUMNS = ("workbench_shown", "message_outdated")
 STATUSES = (OPEN, APPROVED, REJECTED)
 
 ASK_SCHEMA = """
@@ -47,7 +50,8 @@ CREATE TABLE IF NOT EXISTS asks (
     resolved_at TEXT,
     resolved_by TEXT,
     resolved_telegram_id TEXT,
-    workbench_shown TEXT
+    workbench_shown TEXT,
+    message_outdated INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS asks_unposted ON asks (posted_at, id);
 CREATE TABLE IF NOT EXISTS ask_presses (
@@ -56,7 +60,8 @@ CREATE TABLE IF NOT EXISTS ask_presses (
     telegram_user_id TEXT NOT NULL,
     action TEXT NOT NULL,
     outcome TEXT NOT NULL,
-    pressed_at TEXT NOT NULL
+    pressed_at TEXT NOT NULL,
+    via TEXT NOT NULL DEFAULT 'telegram'
 );
 """
 
@@ -76,6 +81,10 @@ def ensure_ask_schema(connection: sqlite3.Connection) -> None:
         connection.execute("ALTER TABLE asks ADD COLUMN workbench_ask_version INTEGER")
     if "workbench_shown" not in columns:
         connection.execute("ALTER TABLE asks ADD COLUMN workbench_shown TEXT")
+    if "message_outdated" not in columns:
+        connection.execute("ALTER TABLE asks ADD COLUMN message_outdated INTEGER NOT NULL DEFAULT 0")
+    if "via" not in {row[1] for row in connection.execute("PRAGMA table_info(ask_presses)")}:
+        connection.execute("ALTER TABLE ask_presses ADD COLUMN via TEXT NOT NULL DEFAULT 'telegram'")
     connection.commit()
 
 
@@ -129,7 +138,7 @@ def get_ask(connection: sqlite3.Connection, ask_id: int) -> dict[str, Any]:
     ask["presses"] = [
         dict(press)
         for press in connection.execute(
-            "SELECT telegram_user_id, action, outcome, pressed_at FROM ask_presses WHERE ask_id = ? ORDER BY id",
+            "SELECT telegram_user_id, action, outcome, pressed_at, via FROM ask_presses WHERE ask_id = ? ORDER BY id",
             (ask_id,),
         )
     ]
@@ -139,7 +148,7 @@ def get_ask(connection: sqlite3.Connection, ask_id: int) -> dict[str, Any]:
 
 def public_view(ask: dict[str, Any]) -> dict[str, Any]:
     """An ask as the API returns it: Workbench's text stays with Workbench's readers and the approver."""
-    return {name: value for name, value in ask.items() if name != "workbench_shown"}
+    return {name: value for name, value in ask.items() if name not in PRIVATE_COLUMNS}
 
 
 def list_asks(connection: sqlite3.Connection, status: str | None = None) -> list[dict[str, Any]]:
@@ -151,8 +160,8 @@ def list_asks(connection: sqlite3.Connection, status: str | None = None) -> list
 
 def unposted(connection: sqlite3.Connection) -> list[dict[str, Any]]:
     rows = connection.execute(
-        "SELECT * FROM asks WHERE posted_at IS NULL "
-        "OR (status = ? AND workbench_ask_id IS NOT NULL AND workbench_shown IS NULL) ORDER BY id",
+        "SELECT * FROM asks WHERE status = ? AND (posted_at IS NULL "
+        "OR (workbench_ask_id IS NOT NULL AND workbench_shown IS NULL)) ORDER BY id",
         (OPEN,),
     ).fetchall()
     return [dict(row) for row in rows]
@@ -189,6 +198,19 @@ def mark_posted(
     with connection:
         write_posted(connection, [ask_id], chat_id, thread_id, message_id)
         connection.execute("UPDATE asks SET workbench_shown = ? WHERE id = ?", (workbench_shown, ask_id))
+
+
+def outdated_messages(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Decided asks whose Telegram message does not say so yet. One never posted has no message to edit."""
+    rows = connection.execute(
+        "SELECT * FROM asks WHERE message_outdated = 1 AND message_id IS NOT NULL ORDER BY id"
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def mark_message_current(connection: sqlite3.Connection, ask_id: int) -> None:
+    with connection:
+        connection.execute("UPDATE asks SET message_outdated = 0 WHERE id = ?", (ask_id,))
 
 
 def mark_held(connection: sqlite3.Connection, ask_id: int, reason: str) -> None:
@@ -230,27 +252,67 @@ def press(
     if action not in ACTIONS:
         raise InvalidInput("action must be approve or reject")
     before = get_ask(connection, ask_id)
-    now = utc_now()
     if not approver_id or telegram_user_id != approver_id:
-        outcome = "not_approver"
-    elif before["status"] == OPEN and not showed_the_question(before, message):
+        record_press(connection, ask_id, telegram_user_id, action, "not_approver", VIA_TELEGRAM)
+        return {"outcome": "not_approver", "ask": get_ask(connection, ask_id)}
+    return decide(connection, before, action, telegram_user_id, approver_name,
+                  showed_the_question(before, message), VIA_TELEGRAM)
+
+
+def decide_from_web(
+    connection: sqlite3.Connection, ask_id: int, fields: Any, approver_id: str | None, approver_name: str
+) -> dict[str, Any]:
+    """Decide an ask as the owner, with the result of a press on its own message. The caller checked who it is.
+
+    approver_id is the owner's Telegram id, None while the bot is off. Workbench accepts no answer without it, so
+    a linked ask then counts as "not_shown". The caller owns the transaction; outcomes are those of press.
+    """
+    resolution = fields.get("resolution") if isinstance(fields, dict) else None
+    action = next((name for name, status in ACTIONS.items() if status == resolution), None)
+    if action is None:
+        raise InvalidInput(f"resolution must be {APPROVED} or {REJECTED}")
+    ask = get_ask(connection, ask_id)
+    shown = not ask["workbench_ask_id"] or (ask["workbench_shown"] is not None and approver_id is not None)
+    result = decide(connection, ask, action, approver_id, approver_name, shown, VIA_WEB)
+    if result["outcome"] != "not_shown":
+        connection.execute("UPDATE asks SET message_outdated = 1 WHERE id = ?", (ask_id,))
+    return result
+
+
+def decide(
+    connection: sqlite3.Connection,
+    ask: dict[str, Any],
+    action: str,
+    telegram_user_id: str | None,
+    approver_name: str,
+    shown: bool,
+    via: str,
+) -> dict[str, Any]:
+    """The approver's answer, from Telegram or the web. The first one stands."""
+    ask_id, workbench_ask_id = ask["id"], ask["workbench_ask_id"]
+    if ask["status"] == OPEN and not shown:
         outcome = "not_shown"
-        sync.forbid_send_against(connection, before["workbench_ask_id"], ACTIONS[action])
     else:
         cursor = connection.execute(
             "UPDATE asks SET status = ?, resolved_at = ?, resolved_by = ?, resolved_telegram_id = ? "
             "WHERE id = ? AND status = ?",
-            (ACTIONS[action], now, approver_name, telegram_user_id, ask_id, OPEN),
+            (ACTIONS[action], utc_now(), approver_name, telegram_user_id, ask_id, OPEN),
         )
         outcome = "resolved" if cursor.rowcount == 1 else "already_resolved"
+    record_press(connection, ask_id, telegram_user_id or "", action, outcome, via)
+    if workbench_ask_id and outcome == "resolved":
+        sync.queue_ask_resolved(connection, workbench_ask_id, ask["workbench_ask_version"] or 1,
+                                ACTIONS[action], telegram_user_id, approver_name, ask_id)
+    elif workbench_ask_id:
+        sync.forbid_send_against(connection, workbench_ask_id, ACTIONS[action])
+    return {"outcome": outcome, "ask": get_ask(connection, ask_id)}
+
+
+def record_press(
+    connection: sqlite3.Connection, ask_id: int, telegram_user_id: str, action: str, outcome: str, via: str
+) -> None:
     connection.execute(
-        "INSERT INTO ask_presses (ask_id, telegram_user_id, action, outcome, pressed_at) VALUES (?, ?, ?, ?, ?)",
-        (ask_id, telegram_user_id, action, outcome, now),
+        "INSERT INTO ask_presses (ask_id, telegram_user_id, action, outcome, pressed_at, via) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (ask_id, telegram_user_id, action, outcome, utc_now(), via),
     )
-    ask = get_ask(connection, ask_id)
-    if outcome == "already_resolved" and ask["workbench_ask_id"]:
-        sync.forbid_send_against(connection, ask["workbench_ask_id"], ACTIONS[action])
-    if outcome == "resolved" and ask["workbench_ask_id"]:
-        sync.queue_ask_resolved(connection, ask["workbench_ask_id"], ask["workbench_ask_version"] or 1,
-                                ask["status"], telegram_user_id, approver_name, ask_id)
-    return {"outcome": outcome, "ask": ask}

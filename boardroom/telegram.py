@@ -2,7 +2,8 @@
 
 Boardroom has its own bot (separate from the Leon and Bullpen bots). It creates the topics it needs
 in the configured forum group, posts each new ask with Approve and Reject buttons, and long-polls
-for button presses. Only a press from the configured approver's Telegram id resolves an ask.
+for button presses. A press resolves an ask only from the configured approver's Telegram id. After a decision
+on the web route, the next round brings the ask's message up to date.
 
 An ask linked to a Workbench ask is posted with the question Boardroom reads from Workbench, never the
 caller's own text, and is held back while that question cannot be read and shown whole.
@@ -216,6 +217,10 @@ def ask_text(ask: dict[str, Any]) -> str:
     return "\n\n".join(parts)
 
 
+def decided_text(ask: dict[str, Any]) -> str:
+    return f"{ask_text(ask)}\n\n{LABELS[ask['status']]} by {ask['resolved_by']} at {ask['resolved_at']}"
+
+
 def button_row(ask_id: int, suffix: str = "") -> list[dict[str, str]]:
     return [
         {"text": f"Approve{suffix}", "callback_data": f"{CALLBACK_PREFIX}:{ask_id}:approve"},
@@ -371,6 +376,7 @@ class Bot:
         if self.locked(get_state, BACKLOG_KEY) is None:
             return self.post_backlog_summary()
         self.refresh_backlog_summary()
+        self.update_outdated_messages()
         return self.post_new_asks()
 
     def post_backlog_summary(self) -> int:
@@ -425,6 +431,26 @@ class Bot:
                     self.locked(set_state, BACKLOG_KEY, json.dumps({**summary, "retry": retry}))
                     return
         self.locked(set_state, BACKLOG_KEY, json.dumps({**summary, "text": content["text"], "gave_up": gave_up}))
+
+    def update_outdated_messages(self) -> None:
+        """Show a web decision on the ask's own message. An outage is retried next round; a refusal is not.
+
+        The summary carries many asks, so it is never edited here: refresh_backlog_summary does that.
+        """
+        summary = self.locked(backlog_summary)
+        for ask in self.locked(asks.outdated_messages):
+            in_summary = summary is not None and (ask["chat_id"], ask["message_id"]) == (
+                summary["chat_id"], summary["message_id"])
+            if not in_summary:
+                try:
+                    self.api.call("editMessageText", {
+                        "chat_id": ask["chat_id"], "message_id": ask["message_id"], "text": decided_text(ask)})
+                except TelegramError as error:
+                    if NOT_MODIFIED not in str(error):
+                        self.report(f"telegram edit of decided ask {ask['id']} failed: {error}")
+                        if error.status not in REFUSED_STATUSES:
+                            continue
+            self.locked(asks.mark_message_current, ask["id"])
 
     def post_new_asks(self) -> int:
         posted = 0
@@ -537,7 +563,7 @@ class Bot:
         edit = {
             "chat_id": self.chat_id,
             "message_id": message.get("message_id") or ask["message_id"],
-            "text": f"{ask_text(ask)}\n\n{label} by {ask['resolved_by']} at {ask['resolved_at']}",
+            "text": decided_text(ask),
         }
         return [answered, ("editMessageText", edit)]
 

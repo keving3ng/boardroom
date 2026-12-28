@@ -531,7 +531,7 @@ class AskThroughTelegramTest(TelegramServerCase):
         self.assertIsNone(refused["resolved_by"])
         self.assertEqual(refused["presses"], [{
             "telegram_user_id": STRANGER, "action": "approve", "outcome": "not_approver",
-            "pressed_at": refused["presses"][0]["pressed_at"],
+            "pressed_at": refused["presses"][0]["pressed_at"], "via": "telegram",
         }])
         [answer] = self.api.called("answerCallbackQuery")
         self.assertIn("Only Kevin", answer["text"])
@@ -802,6 +802,173 @@ class AskThroughTelegramTest(TelegramServerCase):
         self.assertEqual(self.get(f"/asks/{ask['id']}")[1]["status"], "approved")
 
 
+class WebDecisionTest(TelegramServerCase):
+    """BOARDROOM-13: POST /asks/{id}/resolve decides an ask as a press in Telegram does."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.owner = tokens.mint(self.server.connection, "kevin", [tokens.APPROVE])["token"]
+        self.reported: list[str] = []
+        self.bot.report = self.reported.append
+
+    def decide(self, ask: dict[str, Any], resolution: Any, token: str | None = None) -> tuple[int, Any]:
+        body = json.dumps({"resolution": resolution}).encode()
+        return self.request(f"/asks/{ask['id']}/resolve", body, token=token or self.owner)
+
+    def edits(self) -> list[dict[str, Any]]:
+        return self.api.called("editMessageText")
+
+    def queued(self) -> list[dict[str, Any]]:
+        return [json.loads(row[0]) for row in self.server.connection.execute("SELECT payload FROM workbench_outbox")]
+
+    def test_web_and_telegram_leave_the_same_record_event_and_message(self) -> None:
+        self.bot.post_pending()
+        same = ("status", "resolved_by", "resolved_telegram_id", "delivery")
+        for action, resolution in asks.ACTIONS.items():
+            with self.subTest(resolution):
+                pressed, web = self.linked_ask(f"ASK-1{action}"), self.linked_ask(f"ASK-2{action}")
+                self.bot.run_once(0)
+                self.api.press(pressed["id"], action, KEVIN, message_id=self.posted_message(pressed["id"]))
+                self.bot.run_once(0)
+                status, answer = self.decide(web, resolution)
+                self.assertEqual((status, answer["outcome"]), (200, "resolved"))
+                self.bot.run_once(0)
+                self.bot.run_once(0)
+
+                expected, decided = (self.get(f"/asks/{ask['id']}")[1] for ask in (pressed, web))
+                self.assertEqual(decided["status"], resolution)
+                self.assertEqual([decided[name] for name in same], [expected[name] for name in same])
+                self.assertIsNotNone(decided["resolved_at"])
+                self.assertEqual([(p["action"], p["outcome"], p["via"]) for p in decided["presses"]],
+                                 [(action, "resolved", "web")])
+                by_press, by_web = self.queued()[-2:]
+                self.assertEqual(by_web["ask_id"], f"ASK-2{action}")
+                varying = {"ask_id": 0, "boardroom_ask_id": 0, "resolved_at": 0}
+                self.assertEqual({**by_web, **varying}, {**by_press, **varying})
+                [edit] = [e for e in self.edits() if e["message_id"] == decided["message_id"]]
+                self.assertIn(f"{resolution.capitalize()} by kevin at {decided['resolved_at']}", edit["text"])
+                self.assertNotIn("reply_markup", edit)
+
+    def test_the_first_decision_stands(self) -> None:
+        self.bot.post_pending()
+        ask = self.linked_ask("ASK-1")
+        self.bot.run_once(0)
+        self.api.press(ask["id"], "reject", KEVIN)
+        self.bot.run_once(0)
+        before = self.get(f"/asks/{ask['id']}")[1]
+        status, answer = self.decide(ask, "approved")
+        self.assertEqual(status, 409)
+        self.assertIn("already rejected by kevin", answer["error"])
+        status, answer = self.decide(ask, "rejected")
+        self.assertEqual((status, answer["outcome"]), (200, "already_resolved"))
+        after = self.get(f"/asks/{ask['id']}")[1]
+        for field in ("status", "resolved_by", "resolved_at"):
+            self.assertEqual(after[field], before[field])
+        self.assertEqual([event["outcome"] for event in self.queued()], ["rejected"])
+
+    def test_a_web_no_stops_an_unsent_yes_even_though_the_yes_stands(self) -> None:
+        self.bot.post_pending()
+        ask = self.linked_ask("ASK-1")
+        self.bot.run_once(0)
+        self.assertEqual(self.decide(ask, "approved")[0], 200)
+        self.assertEqual(self.decide(ask, "rejected")[0], 409)
+        with contextlib.redirect_stderr(io.StringIO()):
+            sync.sync_once(self.server.connection, self.bot.source)
+        self.assertEqual(self.workbench.resolutions, [])
+
+    def test_asks_of_a_deleted_summary_can_be_decided(self) -> None:
+        first, second = self.ask(question="First?"), self.ask(question="Second?")
+        self.bot.run_once(0)
+        self.api.deleted_messages.add(500)
+        for ask, resolution in ((first, "approved"), (second, "rejected")):
+            self.assertEqual(self.decide(ask, resolution)[0], 200)
+            self.bot.run_once(0)
+            self.bot.run_once(0)
+            self.assertEqual(self.get(f"/asks/{ask['id']}")[1]["status"], resolution)
+        self.assertEqual(len(self.api.called("sendMessage")), 1)
+
+    def test_a_decision_on_a_live_summary_updates_the_summary_and_keeps_its_other_asks(self) -> None:
+        first = self.ask(question="First?")
+        self.ask(question="Second?")
+        self.bot.run_once(0)
+        self.assertEqual(self.decide(first, "approved")[0], 200)
+        self.bot.run_once(0)
+        self.bot.run_once(0)
+        [edit] = self.edits()
+        self.assertIn("1 open, 1 approved, 0 rejected", edit["text"])
+        self.assertIn("Second?", edit["text"])
+        self.assertIn("reply_markup", edit)
+
+    def test_message_edit_is_retried_after_an_outage_and_dropped_after_a_refusal(self) -> None:
+        self.bot.post_pending()
+        for status, edits in ((503, 3), (400, 1)):
+            with self.subTest(status=status):
+                ask = self.ask()
+                self.bot.run_once(0)
+                self.decide(ask, "approved")
+                before = len(self.edits())
+                self.api.fail.add("editMessageText")
+                self.api.fail_status = status
+                self.bot.run_once(0)
+                self.bot.run_once(0)
+                self.api.fail.clear()
+                self.bot.run_once(0)
+                self.bot.run_once(0)
+                self.assertEqual(len(self.edits()) - before, edits)
+
+    def test_an_ask_decided_before_it_is_posted_never_gets_buttons(self) -> None:
+        self.bot.post_pending()
+        ask = self.ask()
+        self.assertEqual(self.decide(ask, "approved")[0], 200)
+        self.bot.run_once(0)
+        self.assertEqual(self.api.called("sendMessage"), [])
+
+    def test_a_decision_made_while_the_ask_is_being_posted_reaches_its_message(self) -> None:
+        self.bot.post_pending()
+        ask = self.ask()
+        send = self.bot.api.call
+
+        def decide_during_send(method: str, params: dict[str, Any], timeout: float | None = None) -> Any:
+            if method == "sendMessage":
+                self.assertEqual(self.decide(ask, "approved")[0], 200)
+            return send(method, params, timeout)
+
+        with mock.patch.object(self.bot.api, "call", decide_during_send):
+            self.bot.run_once(0)
+        self.bot.run_once(0)
+        self.assertIn("Approved by kevin", self.edits()[-1]["text"])
+
+    def test_only_the_owner_can_decide(self) -> None:
+        ask = self.ask()
+        bullpen = tokens.mint(self.server.connection, "bullpen", [tokens.WRITE, tokens.APPROVE])["token"]
+        self.assertEqual(self.decide(ask, "approved", self.token), (403, {"error": "needs boardroom_approve"}))
+        self.assertEqual(self.decide(ask, "approved", bullpen), (403, {"error": "only the owner may decide asks"}))
+        self.assertEqual(self.get(f"/asks/{ask['id']}")[1]["status"], "open")
+
+    def test_a_linked_ask_waits_for_its_question_which_only_the_owner_can_read(self) -> None:
+        self.bot.post_pending()
+        ask = self.ask(workbench_ask_id="ASK-1")
+        self.bot.run_once(0)
+        self.assertEqual(self.decide(ask, "approved")[0], 409)
+        self.assertEqual(self.get(f"/asks/{ask['id']}")[1]["status"], "open")
+        self.listed("ASK-1")
+        self.bot.run_once(0)
+        self.assertIn("Spend $40", self.request(f"/asks/{ask['id']}", token=self.owner)[1]["workbench_question"])
+        self.assertNotIn("Spend $40", json.dumps(self.get(f"/asks/{ask['id']}")[1]))
+        status, answer = self.decide(ask, "approved")
+        self.assertEqual(status, 200)
+        self.assertNotIn("workbench_shown", answer["ask"])
+
+    def test_bad_decisions_change_nothing(self) -> None:
+        ask = self.ask()
+        for resolution in (None, "approve", "open", ["approved"], ""):
+            with self.subTest(resolution=resolution):
+                self.assertEqual(self.decide(ask, resolution)[0], 400)
+        self.assertEqual(self.request(f"/asks/{ask['id']}/resolve", b"[]", token=self.owner)[0], 400)
+        self.assertEqual(self.decide({"id": 99}, "approved"), (404, {"error": "ask_not_found"}))
+        self.assertEqual(self.get(f"/asks/{ask['id']}")[1]["presses"], [])
+
+
 class AskRoutesTest(ServerCase):
     def test_asks_need_write_to_create_and_a_token_to_read(self) -> None:
         reader = tokens.mint(self.server.connection, "bullpen", [tokens.APPROVE])["token"]
@@ -822,18 +989,15 @@ class AskRoutesTest(ServerCase):
         self.assertEqual(self.get("/asks?status=approved")[1]["asks"], [])
         self.assertEqual(self.get("/asks?status=nope")[0], 400)
 
-    def test_web_route_refuses_to_decide_an_open_ask_and_points_to_telegram(self) -> None:
-        approver = tokens.mint(self.server.connection, "bullpen", [tokens.APPROVE])["token"]
-        ask = self.post("/asks", {"question": "Q?", "workbench_ask_id": "ASK-7"})[1]
+    def test_the_web_decides_an_unlinked_ask_while_the_bot_is_off(self) -> None:
+        owner = tokens.mint(self.server.connection, "kevin", [tokens.APPROVE])["token"]
         body = json.dumps({"resolution": "approved"}).encode()
-        for ask_id in (ask["id"], "ASK-7"):
-            with self.subTest(ask_id=ask_id):
-                path = f"/asks/{ask_id}/resolve"
-                self.assertEqual(self.request(path, body), (403, {"error": "needs boardroom_approve"}))
-                status, answer = self.request(path, body, token=approver)
-                self.assertEqual(status, 409)
-                self.assertIn("answer in Telegram", answer["error"])
-        self.assertEqual(self.get(f"/asks/{ask['id']}")[1]["status"], "open")
+        plain = self.post("/asks", {"question": "Q?"})[1]
+        linked = self.post("/asks", {"question": "Q?", "workbench_ask_id": "ASK-7"})[1]
+        status, answer = self.request(f"/asks/{plain['id']}/resolve", body, token=owner)
+        self.assertEqual((status, answer["ask"]["status"], answer["ask"]["resolved_by"]), (200, "approved", "kevin"))
+        self.assertEqual(self.request(f"/asks/{linked['id']}/resolve", body, token=owner)[0], 409)
+        self.assertEqual(self.get(f"/asks/{linked['id']}")[1]["status"], "open")
         self.assertEqual(self.get("/sync/status")[1]["outbox_pending"], 0)
 
     def test_telegram_is_off_without_configuration(self) -> None:

@@ -6,7 +6,7 @@ This repository is public. It must never contain secrets, tokens, internal hostn
 
 ## API
 
-Every route except the health checks, the `/okr` and `/models` page shells and `GET /model-settings` needs `Authorization: Bearer <token>` with a token Boardroom minted itself. Tokens from any other issuer, including Workbench tokens, get 401. Reads need any live token; `POST` routes need the `boardroom_write` capability (403 otherwise). `boardroom_approve` is the capability for approvals. Each write records the participant that made it (`created_by` / `recorded_by`).
+Every route except the health checks, the `/okr` and `/models` page shells and `GET /model-settings` needs `Authorization: Bearer <token>` with a token Boardroom minted itself. Tokens from any other issuer, including Workbench tokens, get 401. Reads need any live token; `POST` routes need the `boardroom_write` capability (403 otherwise). `boardroom_approve` is the capability for approvals; asks can be decided only by `kevin` with it. Each write records the participant that made it (`created_by` / `recorded_by`).
 
 - `GET /healthz`, `GET /readyz`: health checks, no token.
 - `GET /okr`: the OKR chart page (no token for the page itself; it asks for one and reads `GET /okr/data`, which needs a token). See [docs/okr-charts.md](docs/okr-charts.md).
@@ -21,12 +21,12 @@ Every route except the health checks, the `/okr` and `/models` page shells and `
 - `GET /alerts?open=1`: missed-run alerts.
 - `POST /process/audit-findings` with Bullpen's `/api/audit-findings` view (`{"findings": [...]}`): stores finding ids, states, dates and evidence ids (never titles); posting it again changes nothing. `GET /process/baselines`: each process-review series' 30-day baseline, trend and whether a target can be proposed yet. See [docs/process-okrs.md](docs/process-okrs.md).
 - `POST /restarts` with `service`, `started_at`, `start_event`, optional `ready_at` and `end_event`: a runner or controller restart, for the time-to-recover OKR.
-- `POST /asks` with `question`, optional `detail`, `topic` (default `Boardroom`) and `workbench_ask_id` (with `workbench_ask_version`, default 1); `GET /asks?status=open`, `GET /asks/{id}`: Ask records. The Boardroom Telegram bot posts each ask into its Boardroom topic with Approve and Reject buttons; only the approver's Telegram id can decide. See [docs/telegram-asks.md](docs/telegram-asks.md).
+- `POST /asks` with `question`, optional `detail`, `topic` (default `Boardroom`) and `workbench_ask_id` (with `workbench_ask_version`, default 1); `GET /asks?status=open`, `GET /asks/{id}`: Ask records. The Boardroom Telegram bot posts each ask into its Boardroom topic with Approve and Reject buttons; only the approver's Telegram id can decide there. See [docs/telegram-asks.md](docs/telegram-asks.md).
 - `GET /models`: the model settings page. Anyone can view it. Changing a model needs the owner's key, which the page asks for once, keeps in the browser's local storage and sends only as a Bearer header; "Forget key" removes it. Opened at a `boardroom.` hostname, the page also shows per-model ticket stats, which the browser reads without the key from `/api/model-stats` on the same hostname under `bullpen.`; that host is the only other one its Content-Security-Policy allows.
 - `GET /model-settings`: the model chosen for each role, the allowed choices, recent changes with the old and new model, and when each role last changed. No token needed.
 - `POST /model-settings` with `role`, `model`, `base_revision`, and `POST /model-settings/undo` with `base_revision`: only the participant `kevin` holding `model_settings`. The owner key is the one whose SHA-256 is in `boardroom/owner_key.sha256`; without that file there is none. A stale `base_revision` answers 409.
 - `GET /telegram/status`: whether the bot is on, its topics, asks waiting to be posted, last poll and last error.
-- `POST /asks/{ask_id}/resolve` with `resolution`: needs `boardroom_approve`. Does not decide asks yet: it always answers 409 and changes nothing. Answer in Telegram.
+- `POST /asks/{ask_id}/resolve` with `resolution` (`approved` or `rejected`): decides an open ask as a press in Telegram does. Only the participant `kevin` holding `boardroom_approve` may (403 otherwise); the owner key does not hold it, so mint one with `python3 -m boardroom.tokens mint kevin boardroom_approve`. 409 when the ask was already decided the other way. See [docs/telegram-asks.md](docs/telegram-asks.md).
 
 Boardroom pulls changed records from Workbench on a schedule; Workbench never writes into Boardroom. See [docs/workbench-sync.md](docs/workbench-sync.md).
 

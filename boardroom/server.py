@@ -31,13 +31,15 @@ OKR_VALUES_PATH = re.compile(r"^/okrs/(\d{1,18})/values$")
 WORKBENCH_PATH = re.compile(r"^/workbench/([a-z_]+)$")
 METRIC_PATH = re.compile(r"^/metrics/([a-z][a-z0-9_]{0,63})$")
 ASK_PATH = re.compile(r"^/asks/(\d{1,18})$")
-ASK_RESOLVE_PATH = re.compile(r"^/asks/([A-Za-z0-9_.:-]{1,128})/resolve$")
+ASK_RESOLVE_PATH = re.compile(r"^/asks/(\d{1,18})/resolve$")
 PAGE_POLICY = (
     "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; "
     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
 MODELS_PAGE = "/models"
-DECIDE_IN_TELEGRAM = "asks cannot be decided here; answer in Telegram"
+QUESTION_NOT_SHOWN = (
+    "not recorded: the Telegram bot is off or has not shown this ask's Workbench question yet; see post_error"
+)
 DEFAULT_LIST_LIMIT = 100
 MAX_LIST_LIMIT = 1000
 
@@ -49,9 +51,19 @@ class BadRequest(Exception):
         self.error = error
 
 
-def refuse_web_decision(connection: sqlite3.Connection, body: Any, participant: str) -> None:
-    """Only a Telegram press decides an ask, so this route changes and queues nothing."""
-    raise BadRequest(CONFLICT, DECIDE_IN_TELEGRAM)
+def decide_ask(
+    connection: sqlite3.Connection, ask_id: int, body: Any, participant: str, bot: telegram.Bot | None
+) -> dict[str, Any]:
+    """The owner's web decision. An answer that did not take effect is a 409, never a success."""
+    approver_id, name = (bot.approver_id, bot.approver_name) if bot else (None, participant)
+    with connection:
+        result = asks.decide_from_web(connection, ask_id, body, approver_id, name)
+    ask = result["ask"]
+    if result["outcome"] == "not_shown":
+        raise BadRequest(CONFLICT, QUESTION_NOT_SHOWN)
+    if ask["status"] != body["resolution"]:
+        raise BadRequest(CONFLICT, f"already {ask['status']} by {ask['resolved_by']} at {ask['resolved_at']}")
+    return {"outcome": result["outcome"], "ask": asks.public_view(ask)}
 
 
 def make_handler(
@@ -114,7 +126,7 @@ def make_handler(
                     lambda: {"asks": [asks.public_view(a) for a in locked(asks.list_asks, status)]}))
             elif ask:
                 ask_id = int(ask.group(1))
-                self.respond(OK, lambda: self.read(lambda: asks.public_view(locked(asks.get_ask, ask_id))))
+                self.respond(OK, lambda: self.read_ask(ask_id))
             elif path == "/process/baselines":
                 self.respond(OK, lambda: self.read(lambda: locked(process_review.baselines, charts.SERIES)))
             elif path == "/model-settings":
@@ -146,7 +158,10 @@ def make_handler(
             elif path == "/model-settings/undo":
                 self.respond(OK, lambda: self.write_as_owner(model_settings.undo_change))
             elif ask:
-                self.respond(CONFLICT, lambda: self.write(refuse_web_decision, tokens.APPROVE))
+                ask_id = int(ask.group(1))
+                self.respond(OK, lambda: self.write_as_owner(
+                    lambda db, body, who: decide_ask(db, ask_id, body, who, bot), tokens.APPROVE,
+                    "only the owner may decide asks"))
             else:
                 self.send_json(NOT_FOUND, {"error": "not_found"})
 
@@ -166,15 +181,29 @@ def make_handler(
             self.authorize(None)
             return action()
 
+        def read_ask(self, ask_id: int) -> dict[str, Any]:
+            """The owner, who may decide it here, also gets the Workbench question a linked ask stands for."""
+            caller = self.authorize(None)
+            ask = locked(asks.get_ask, ask_id)
+            shown = asks.public_view(ask)
+            if caller["participant"] == model_settings.OWNER and tokens.APPROVE in caller["capabilities"]:
+                shown["workbench_question"] = ask["workbench_shown"]
+            return shown
+
         def write(self, action: Callable[[sqlite3.Connection, Any, str], Any], capability: str = tokens.WRITE) -> Any:
             caller = self.authorize(capability)
             return locked(action, self.read_json(), caller["participant"])
 
-        def write_as_owner(self, action: Callable[[sqlite3.Connection, Any, str], Any]) -> Any:
-            if self.authorize(tokens.MODELS)["participant"] != model_settings.OWNER:
+        def write_as_owner(
+            self,
+            action: Callable[[sqlite3.Connection, Any, str], Any],
+            capability: str = tokens.MODELS,
+            refusal: str = "only the owner may change model settings",
+        ) -> Any:
+            if self.authorize(capability)["participant"] != model_settings.OWNER:
                 self.close_connection = True
-                raise BadRequest(FORBIDDEN, "only the owner may change model settings")
-            return self.write(action, tokens.MODELS)
+                raise BadRequest(FORBIDDEN, refusal)
+            return self.write(action, capability)
 
         def respond(self, status: int, action: Callable[[], Any]) -> None:
             try:

@@ -21,6 +21,8 @@ The live release is a skeleton: `/healthz`, `/readyz` and a database holding one
 
 ## Known limits of asks in this release
 
+BOARDROOM-13 has since removed the first limit and the dead end in the second: see [telegram-asks.md](telegram-asks.md).
+
 - **The web does not decide asks.** `POST /asks/<id>/resolve` answers 409 for every ask, changes nothing and says to answer in Telegram. There is no ask page. The follow-up is the P1 Workbench ticket BOARDROOM-13, "Web decision route for Boardroom asks".
 - **A deleted summary is not sent again.** The asks in the first-start summary never get messages of their own. If someone deletes the summary in Telegram, its open asks cannot be decided anywhere until BOARDROOM-13 is done; create them again to get new messages. Asks created after the first start each have their own message, and only that message decides them; if it is deleted, the same limit applies to that ask.
 - **A second summary can be sent, rarely.** This happens if Telegram delivers the summary but its reply is lost, or if Boardroom stops before recording it.
