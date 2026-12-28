@@ -97,7 +97,7 @@ def remember(read: Read, runs: Iterable[Run], list_pulls: ListPulls, now: dateti
 
 
 def _all_runs(db: sqlite3.Connection) -> list[Run]:
-    return [(row["repo"], {"event": "pull_request", "head_branch": row["head"], "head_sha": row["head_sha"],
+    return [(row["repo"], {"id": row["run_id"], "event": "pull_request", "head_branch": row["head"], "head_sha": row["head_sha"],
                            "pull_requests": [] if row["pr"] is None else [{"number": row["pr"]}],
                            "status": row["status"], "conclusion": row["conclusion"],
                            "created_at": row["created_at"], "updated_at": row["updated_at"]})

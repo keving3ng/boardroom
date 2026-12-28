@@ -21,6 +21,17 @@ Each value carries a `detail` object with the counts behind it and the rule text
 
 To show a series on an OKR, create the OKR with `"metric": "<series>"`; every run then also writes the day's value into that OKR's `okr_values` (recorded by `collector:<job>`). Days with nothing to measure are kept in `metric_values` with a null value and are not copied to the OKR.
 
+A null day removes the collector's earlier OKR value only when the run can show the day was restated, never merely because it can no longer see the data. Values posted by a person are never removed.
+
+| Series | The earlier value is removed when |
+| --- | --- |
+| `agent_clean_completion_pct` | every task and claim behind it is still synced and none counts for that day now (for example the task was reopened) |
+| `ci_minutes_per_pr_*` | every stored run of the PRs behind it is still stored and no PR goes green that day now (for example another run on the commit failed the same day) |
+| `auth_coverage_pct` | the day's counter is synced and counts no requests |
+| `test_policy_blocked_runs`, `_7d` | a day it covers now has blocks but none classified |
+
+Every other series keeps the value. The inputs are stored as `sources` in the value's `detail`, so a value collected before this was added is kept unless a later run collects it again first.
+
 ### CI time per PR
 
 GitHub is asked only for the last 7 days of runs, so this series is computed from stored runs instead (`ci_pr_runs`, `boardroom/ci_runs.py`). The store only gains history, so a day restated later never sees less than it did before, and each PR counts once, on the UTC day it first went green.

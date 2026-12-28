@@ -120,6 +120,10 @@ def _row(day: str, metric: str, value: float | None, detail: dict[str, Any]) -> 
     return {"day": day, "metric": metric, "value": None if value is None else round(value, 1), "detail": detail}
 
 
+def _traced(row: dict[str, Any], sources: list[str], visible: set[str]) -> dict[str, Any]:
+    return {**row, "sources": sorted(sources), "visible": visible}
+
+
 def _on_label(job: dict[str, Any], label: str) -> bool:
     return label in (job.get("labels") or [])
 
@@ -233,7 +237,7 @@ def _green_at(head: list[dict[str, Any]]) -> datetime | None:
     return last
 
 
-def _push_to_green(runs: list[dict[str, Any]]) -> tuple[datetime, float] | None:
+def _push_to_green(runs: list[dict[str, Any]]) -> tuple[datetime, float, list[str]] | None:
     heads: dict[str, list[dict[str, Any]]] = {}
     for run in runs:
         heads.setdefault(run["sha"], []).append(run)
@@ -241,7 +245,7 @@ def _push_to_green(runs: list[dict[str, Any]]) -> tuple[datetime, float] | None:
     if not green:
         return None
     first_push, first_green = min(run["created"] for run in runs), min(green)
-    return first_green, (first_green - first_push).total_seconds() / 60
+    return first_green, (first_green - first_push).total_seconds() / 60, [run["id"] for run in runs]
 
 
 def _runs_by_pr(runs: Iterable[tuple[str, dict[str, Any]]]) -> list[list[dict[str, Any]]]:
@@ -254,7 +258,8 @@ def _runs_by_pr(runs: Iterable[tuple[str, dict[str, Any]]]) -> list[list[dict[st
         ok = run.get("status") in (None, "completed") and run.get("conclusion") in GREEN_CONCLUSIONS
         number = next((pr.get("number") for pr in run.get("pull_requests") or []), None)
         branches.setdefault((repo, run.get("head_branch")), []).append(
-            {"sha": run["head_sha"], "created": created, "updated": updated, "ok": ok, "number": number})
+            {"id": f"run:{repo}:{run.get('id')}", "sha": run["head_sha"], "created": created, "updated": updated, "ok": ok,
+             "number": number})
     prs: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     for (repo, branch), found in branches.items():
         found.sort(key=lambda run: run["created"])
@@ -273,16 +278,21 @@ def _runs_by_pr(runs: Iterable[tuple[str, dict[str, Any]]]) -> list[list[dict[st
 
 def ci_per_pr_rows(runs: Iterable[tuple[str, dict[str, Any]]], days: list[str]) -> list[dict[str, Any]]:
     by_day: dict[str, list[float]] = {}
+    sources: dict[str, list[str]] = {}
+    visible: set[str] = set()
     for pr_runs in _runs_by_pr(runs):
+        visible.update(run["id"] for run in pr_runs)
         result = _push_to_green(pr_runs)
         if result:
             by_day.setdefault(day_of(result[0]), []).append(result[1])
+            sources.setdefault(day_of(result[0]), []).extend(result[2])
     rows = []
     for day in days:
         minutes = by_day.get(day, [])
         detail = {"prs": len(minutes), "rule": CI_PER_PR_RULE}
-        rows.append(_row(day, CI_PER_PR_MEDIAN, statistics.median(minutes) if minutes else None, detail))
-        rows.append(_row(day, CI_PER_PR_P90, p90(minutes) if minutes else None, detail))
+        for metric, value in ((CI_PER_PR_MEDIAN, statistics.median(minutes) if minutes else None),
+                              (CI_PER_PR_P90, p90(minutes) if minutes else None)):
+            rows.append(_traced(_row(day, metric, value, detail), sources.get(day, []), visible))
     return rows
 
 
@@ -353,10 +363,15 @@ def completion_rows(
     tasks: Iterable[dict[str, Any]], events: Iterable[dict[str, Any]], human: str, now: datetime, days: list[str]
 ) -> list[dict[str, Any]]:
     by_task: dict[str, list[dict[str, Any]]] = {}
+    visible: set[str] = set()
     for event in events:
         by_task.setdefault(str(event.get("task_id")), []).append(event)
+        if event.get("kind") in CLAIM_STARTS:
+            visible.add(f"claim:{event.get('id')}:{human}")
+    sources: dict[str, list[str]] = {day: [] for day in days}
     tally = {day: {"done": 0, "clean": 0, "retried": 0, "manually_fixed": 0, "not_agent": 0} for day in days}
     for task in tasks:
+        visible.add(f"task:{task.get('id')}")
         completed = parse_time(task.get("completed_at"))
         if task.get("status") != "done" or completed is None or day_of(completed) not in tally:
             continue
@@ -372,6 +387,8 @@ def completion_rows(
             if (event.get("actor") == human and event.get("kind") in HUMAN_EDITS and moment is not None
                     and completed <= moment <= completed + DAY):
                 fixed = True
+        sources[day_of(completed)] += [f"task:{task.get('id')}",
+                                       *(f"claim:{event.get('id')}:{human}" for event in claims)]
         retried = len(claims) > 1
         row["done"] += 1
         row["retried"] += retried
@@ -382,7 +399,8 @@ def completion_rows(
         counts = tally[day]
         ends = datetime.fromisoformat(day).replace(tzinfo=timezone.utc) + DAY
         detail = {**counts, "provisional": ends + DAY > now, "rule": COMPLETION_RULE}
-        rows.append(_row(day, AGENT_COMPLETION, 100 * counts["clean"] / counts["done"] if counts["done"] else None, detail))
+        value = 100 * counts["clean"] / counts["done"] if counts["done"] else None
+        rows.append(_traced(_row(day, AGENT_COMPLETION, value, detail), sources[day], visible))
     return rows
 
 
@@ -397,8 +415,9 @@ def auth_coverage_rows(counters: Iterable[dict[str, Any]], days: list[str]) -> l
     for day in days:
         counts = by_day.get(day, {"authenticated": 0, "unauthenticated": 0})
         total = counts["authenticated"] + counts["unauthenticated"]
-        rows.append(_row(day, AUTH_COVERAGE, 100 * counts["authenticated"] / total if total else None,
-                         {**counts, "rule": AUTH_COVERAGE_RULE}))
+        row = _row(day, AUTH_COVERAGE, 100 * counts["authenticated"] / total if total else None,
+                   {**counts, "rule": AUTH_COVERAGE_RULE})
+        rows.append({**row, "retract": day in by_day and not total})
     return rows
 
 
@@ -642,6 +661,7 @@ def policy_block_rows(tasks: Iterable[dict[str, Any]], events: Iterable[dict[str
             tally[day]["blocked_runs"] += count
             tally[day]["unclassified"] += count
     daily: dict[str, float | None] = {}
+    restated: set[str] = set()
     details: dict[str, dict[str, Any]] = {}
     for day in span:
         starts = datetime.fromisoformat(day).replace(tzinfo=timezone.utc)
@@ -653,6 +673,7 @@ def policy_block_rows(tasks: Iterable[dict[str, Any]], events: Iterable[dict[str
             evidence = "no successful Workbench sync covers this day"
         elif counts["blocked_runs"] and counts["unclassified"] == counts["blocked_runs"]:
             evidence = "blocks seen but none classified"
+            restated.add(day)
         else:
             evidence = None
         partial = synced_through is not None and synced_through < ends and evidence is None
@@ -665,7 +686,7 @@ def policy_block_rows(tasks: Iterable[dict[str, Any]], events: Iterable[dict[str
     rows = []
     for day in days:
         detail = details[day]
-        rows.append(_row(day, POLICY_BLOCKS, daily[day], {**detail, "rule": POLICY_RULE}))
+        rows.append({**_row(day, POLICY_BLOCKS, daily[day], {**detail, "rule": POLICY_RULE}), "retract": day in restated})
         window = span[span.index(day) - POLICY_WINDOW_DAYS + 1: span.index(day) + 1]
         known = [daily[d] for d in window if daily[d] is not None]
         keys = ("bench_229_blocked", "bench_229_observed", TEST_POLICY, "retries_deduplicated", "reclassified_out",
@@ -673,9 +694,10 @@ def policy_block_rows(tasks: Iterable[dict[str, Any]], events: Iterable[dict[str
         bench = {key: sum(tally[d][key] for d in window) for key in keys}
         bench["parity_ok"] = bench["bench_229_blocked"] == (bench[TEST_POLICY] + bench["retries_deduplicated"]
                                                             + bench["reclassified_out"] - bench["reclassified_in"])
-        rows.append(_row(day, POLICY_BLOCKS_7D, sum(known) if len(known) == len(window) else None,
-                         {"known_days": len(known), "days": len(window), "known_sum": sum(known),
-                          "from": window[0], "to": window[-1], **bench, "rule": POLICY_7D_RULE}))
+        weekly = _row(day, POLICY_BLOCKS_7D, sum(known) if len(known) == len(window) else None,
+                      {"known_days": len(known), "days": len(window), "known_sum": sum(known),
+                       "from": window[0], "to": window[-1], **bench, "rule": POLICY_7D_RULE})
+        rows.append({**weekly, "retract": not restated.isdisjoint(window)})
         coverage = detail["coverage_pct"] if detail["evidence"] == "ok" or detail["evidence"].endswith("classified") else None
         rows.append(_row(day, POLICY_COVERAGE, coverage,
                          {key: detail[key] for key in ("blocked_runs", "unclassified", "reason_known", "evidence")}

@@ -136,17 +136,32 @@ def register(connection: sqlite3.Connection, jobs: list[Job], now: datetime) -> 
 
 
 def write_rows(connection: sqlite3.Connection, job: str, rows: list[dict[str, Any]], now: datetime) -> int:
-    """Upsert daily values; mirror non-empty ones into okr_values for OKRs linked to the metric."""
+    """Upsert daily values; mirror non-empty ones into okr_values for OKRs linked to the metric.
+
+    An empty day removes the collector's earlier OKR value only on proof that the day was restated: the row says
+    so ("retract"), or every input stored as that value's "sources" is still "visible" to this run. Inputs that a
+    collection window no longer reaches prove nothing, so the value stays.
+    """
     stamp = iso(now)
     with connection:
         for row in rows:
+            previous = connection.execute("SELECT detail FROM metric_values WHERE metric = ? AND day = ?",
+                                          (row["metric"], row["day"])).fetchone()
+            detail = {**row["detail"], "sources": row["sources"]} if row.get("sources") else row["detail"]
             connection.execute(
                 "INSERT INTO metric_values (metric, day, value, detail, job, collected_at) VALUES (?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT (metric, day) DO UPDATE SET value = excluded.value, detail = excluded.detail, "
                 "job = excluded.job, collected_at = excluded.collected_at",
-                (row["metric"], row["day"], row["value"], json.dumps(row["detail"], sort_keys=True), job, stamp),
+                (row["metric"], row["day"], row["value"], json.dumps(detail, sort_keys=True), job, stamp),
             )
             if row["value"] is None:
+                sources = json.loads(previous[0]).get("sources") if previous else None
+                if row.get("retract") or (sources and row.get("visible", set()).issuperset(sources)):
+                    connection.execute(
+                        "DELETE FROM okr_values WHERE day = ? AND recorded_by = ? "
+                        "AND okr_id IN (SELECT id FROM okrs WHERE metric = ?)",
+                        (row["day"], f"collector:{job}", row["metric"]),
+                    )
                 continue
             for (okr_id,) in connection.execute("SELECT id FROM okrs WHERE metric = ?", (row["metric"],)).fetchall():
                 connection.execute(

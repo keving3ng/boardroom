@@ -304,6 +304,118 @@ class SourceJobsTest(unittest.TestCase):
                                                           ("runner-2", "restart", None)])
 
 
+class RestatedUnknownTest(unittest.TestCase):
+    def setUp(self):
+        self.db, self.lock = open_db(), threading.Lock()
+
+    def okr(self, metric):
+        return store.create_okr(self.db, {"objective": "o", "key_result": "k", "target": 1,
+                                          "target_date": "2027-03-31", "metric": metric})["id"]
+
+    def run_at(self, job, moment):
+        collectors.register(self.db, [job], moment)
+        self.assertEqual(collectors.run_job(self.db, self.lock, job, Clock(moment))["status"], "ok")
+
+    def values(self, okr):
+        return [(v["day"], v["value"]) for v in store.list_okr_values(self.db, okr)]
+
+    def put(self, resource, item):
+        self.db.execute("INSERT OR REPLACE INTO workbench_records (resource, id, updated_at, body, synced_at) "
+                        "VALUES (?, ?, ?, ?, ?)", (resource, str(item["id"]), "2026-12-19T00:00:00Z",
+                                                   json.dumps(item), "2026-12-19T00:00:00Z"))
+
+    def completed_task(self):
+        done = datetime(2026, 12, 18, 10, tzinfo=timezone.utc).timestamp()
+        self.put("tasks", {"id": 1, "status": "done", "completed_at": done})
+        self.put("task_events", {"id": 10, "task_id": 1, "kind": "claim", "actor": "agent", "created_at": done - 60})
+        okr = self.okr(okr_rules.AGENT_COMPLETION)
+        self.run_at(collectors.workbench_feed_job("human", 3600), NOW)
+        self.assertEqual(self.values(okr), [("2026-12-18", 100.0)])
+        return okr
+
+    def test_a_reopened_task_takes_its_completion_value_off_the_okr(self):
+        okr = self.completed_task()
+        self.put("tasks", {"id": 1, "status": "ready"})
+        self.run_at(collectors.workbench_feed_job("human", 3600), NOW)
+        self.assertEqual(self.values(okr), [])
+
+    def test_a_value_posted_by_a_person_survives_the_restatement(self):
+        okr = self.completed_task()
+        store.record_okr_value(self.db, okr, {"day": "2026-12-18", "value": 70}, "owner")
+        self.put("tasks", {"id": 1, "status": "ready"})
+        self.run_at(collectors.workbench_feed_job("human", 3600), NOW)
+        self.assertEqual(self.values(okr), [("2026-12-18", 70.0)])
+
+    def test_the_value_stays_when_its_inputs_can_no_longer_be_seen(self):
+        for gone in ("tasks", "task_events"):
+            with self.subTest(gone=gone):
+                self.setUp()
+                okr = self.completed_task()
+                self.db.execute("DELETE FROM workbench_records WHERE resource = ?", (gone,))
+                self.run_at(collectors.workbench_feed_job("human", 3600), NOW)
+                self.assertEqual(self.values(okr), [("2026-12-18", 100.0)])
+
+    def test_a_runner_job_whose_run_left_the_window_keeps_its_pickup_value(self):
+        job = {"id": 1, "labels": [LABEL], "conclusion": "success", "status": "completed", "runner_name": "r",
+               "steps": [], "created_at": "2026-12-09T23:58:00Z", "started_at": "2026-12-10T00:01:00Z",
+               "completed_at": "2026-12-10T00:05:00Z"}
+        okr = self.okr(okr_rules.PICKUP_P50)
+        for day in (10, 15, 16, 17):
+            runs = [{"id": 7, "created_at": "2026-12-08T12:00:00Z"}] if day <= 15 else []
+            client = FakeGitHub([job] if runs else [], runs)
+            self.run_at(collectors.github_job(client, ["o/r"], LABEL, 16, 3600),
+                        datetime(2026, 12, day, 12, tzinfo=timezone.utc))
+            self.assertEqual(self.values(okr), [("2026-12-10", 180.0)], day)
+
+    def ci_run(self, run_id, **changes):
+        return {"id": run_id, "event": "pull_request", "head_sha": "a", "pull_requests": [{"number": 3}],
+                "status": "completed", "conclusion": "success", "created_at": "2026-12-18T10:00:00Z",
+                "updated_at": "2026-12-18T10:12:00Z", **changes}
+
+    def test_ci_time_leaves_the_okr_when_a_later_run_fails_the_commit_the_same_day(self):
+        okr = self.okr(okr_rules.CI_PER_PR_MEDIAN)
+
+        def collect(runs):
+            self.run_at(collectors.github_job(FakeGitHub([], runs), ["o/r"], LABEL, 16, 3600), NOW)
+            return self.values(okr)
+
+        self.assertEqual(collect([self.ci_run(1)]), [("2026-12-18", 12.0)])
+        self.assertEqual(collect([]), [("2026-12-18", 12.0)])
+        failed = self.ci_run(2, conclusion="failure", created_at="2026-12-18T11:00:00Z",
+                             updated_at="2026-12-18T11:05:00Z")
+        self.assertEqual(collect([failed]), [])
+
+    def test_auth_coverage_leaves_the_okr_when_the_day_is_restated_as_no_requests(self):
+        okr = self.okr(okr_rules.AUTH_COVERAGE)
+        job = collectors.workbench_feed_job(None, 3600)
+        counter = {"id": "2026-12-18", "day": "2026-12-18", "authenticated": 9, "unauthenticated": 1}
+        self.put("auth_daily", counter)
+        self.run_at(job, NOW)
+        self.db.execute("DELETE FROM workbench_records")
+        self.run_at(job, NOW)
+        self.assertEqual(self.values(okr), [("2026-12-18", 90.0)])
+        self.put("auth_daily", {**counter, "authenticated": 0, "unauthenticated": 0})
+        self.run_at(job, NOW)
+        self.assertEqual(self.values(okr), [])
+
+    def test_policy_counts_leave_the_okr_when_a_day_has_only_unclassified_blocks(self):
+        daily, weekly = self.okr(okr_rules.POLICY_BLOCKS), self.okr(okr_rules.POLICY_BLOCKS_7D)
+        job = collectors.workbench_feed_job("human", 3600)
+        now = datetime(2026, 12, 26, 18, tzinfo=timezone.utc)
+        self.db.execute("INSERT INTO sync_runs (started_at, finished_at, status) VALUES (?, ?, 'ok')",
+                        ("2026-12-26T12:00:00Z", "2026-12-26T12:00:05Z"))
+        self.run_at(job, now)
+        self.assertIn(("2026-12-25", 0.0), self.values(daily))
+        self.assertIn(("2026-12-26", 0.0), self.values(weekly))
+        self.put("task_events", {"id": 30, "task_id": 3, "kind": "updated", "actor": "agent",
+                                 "body": json.dumps({"status": "blocked"}),
+                                 "created_at": datetime(2026, 12, 25, 9, tzinfo=timezone.utc).timestamp()})
+        self.run_at(job, now)
+        self.assertNotIn("2026-12-25", dict(self.values(daily)))
+        self.assertNotIn("2026-12-26", dict(self.values(weekly)))
+        self.assertIn("2026-12-26", dict(self.values(daily)))
+
+
 class EnvironmentTest(unittest.TestCase):
     def test_only_the_restart_and_process_review_jobs_run_without_github_or_workbench(self):
         self.assertEqual([job.name for job in collectors.jobs_from_environment({}, False)],
