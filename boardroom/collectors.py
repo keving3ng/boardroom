@@ -121,7 +121,11 @@ def ensure_collector_schema(connection: sqlite3.Connection) -> None:
 
 
 def register(connection: sqlite3.Connection, jobs: list[Job], now: datetime) -> None:
+    names = [job.name for job in jobs]
+    unconfigured = f"job NOT IN ({', '.join('?' * len(names))})"
     with connection:
+        connection.execute(f"UPDATE alerts SET resolved_at = ? WHERE resolved_at IS NULL AND {unconfigured}",
+                           (iso(now), *names))
         for job in jobs:
             connection.execute(
                 "INSERT INTO collector_jobs (job, interval_seconds, registered_at) VALUES (?, ?, ?) "
@@ -205,11 +209,15 @@ def missed_after(interval: float) -> float:
     return MISSED_AFTER_INTERVALS * interval + MISSED_SLACK_SECONDS
 
 
-def check_missed(connection: sqlite3.Connection, now: datetime) -> list[dict[str, Any]]:
+def check_missed(
+    connection: sqlite3.Connection, now: datetime, configured: set[str] | None = None
+) -> list[dict[str, Any]]:
     """Raise one open missed_run alert per job that has had no successful run for too long."""
     raised = []
     with connection:
         for row in connection.execute("SELECT * FROM collector_jobs ORDER BY job").fetchall():
+            if configured is not None and row["job"] not in configured:
+                continue
             since = okr_rules.parse_time(row["last_success_at"] or row["registered_at"])
             if since is None or (now - since).total_seconds() <= missed_after(row["interval_seconds"]):
                 continue
@@ -528,7 +536,7 @@ class CollectorScheduler:
     def check(self) -> list[dict[str, Any]]:
         try:
             with self.lock:
-                raised = check_missed(self.connection, self.clock())
+                raised = check_missed(self.connection, self.clock(), {job.name for job in self.jobs})
         except Exception as error:
             print(f"collector watch failed: {type(error).__name__}", file=sys.stderr)
             return []

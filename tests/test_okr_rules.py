@@ -19,7 +19,7 @@ def by(rows, metric):
 def timed_job(job_id, times, labels=("self-hosted", LABEL)):
     created, started, completed = (f"{YESTERDAY}T{clock}:00Z" for clock in times.split())
     return {"id": job_id, "labels": list(labels), "conclusion": "success", "steps": [], "status": "completed",
-            "created_at": created, "started_at": started, "completed_at": completed}
+            "runner_name": "r", "created_at": created, "started_at": started, "completed_at": completed}
 
 
 PEAK_JOBS = [
@@ -63,6 +63,22 @@ class PickupTest(unittest.TestCase):
         self.assertEqual(p50["value"], 300.0)
         self.assertEqual(p90["value"], 750.0)
         self.assertEqual(by(rows, okr_rules.PICKUP_P50)["2026-12-19"]["detail"]["never_started_in_window"], 1)
+
+
+class NoRunnerTest(unittest.TestCase):
+    def test_a_job_without_a_runner_is_not_a_pickup_and_stays_queued(self):
+        busy = timed_job(1, "10:00 10:00 11:00")
+        cases = {
+            "queued": {"status": "queued", "conclusion": None, "completed_at": None},
+            "cancelled while queued": {"conclusion": "cancelled", "completed_at": f"{YESTERDAY}T10:30:00Z"},
+        }
+        for name, fields in cases.items():
+            with self.subTest(name):
+                queued = {**timed_job(2, "10:05 10:05 10:05"), "runner_name": None, **fields}
+                pickup = by(okr_rules.pickup_rows([queued], LABEL, DAYS), okr_rules.PICKUP_P50)[YESTERDAY]
+                self.assertIsNone(pickup["value"])
+                rows = okr_rules.peak_queue_rows([busy, queued], LABEL, 1, NOW, DAYS)
+                self.assertGreater(by(rows, okr_rules.PEAK_QUEUE_P90)[YESTERDAY]["detail"]["peak_minutes"], 0)
 
 
 SETUP_OK = [{"name": "Set up job", "conclusion": "success"}, {"name": "Run tests", "conclusion": "failure"}]

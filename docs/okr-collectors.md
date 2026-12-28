@@ -26,6 +26,7 @@ To show a series on an OKR, create the OKR with `"metric": "<series>"`; every ru
 - Each job has a heartbeat row in `collector_jobs` (last start, last finish, last success, status, error, rows) and one row per run in `collector_runs`.
 - A job runs when its interval has passed since its last start, so a restart of Boardroom does not reset the schedule.
 - A watchdog thread checks every minute. A job with no successful run for two intervals plus five minutes (counted from registration if it never succeeded, so missed runs across a Boardroom outage are caught on start) gets one open `missed_run` alert. The alert is printed to stderr, posted to the alert webhook if one is configured, and resolved by the job's next successful run.
+- A job that is no longer configured is left out of the missed-run check, and its open alerts are resolved at start. Its heartbeat row, runs and values stay.
 - `GET /collectors/status` shows each job's heartbeat, whether it is overdue, its series and the latest day per series, plus open alerts. `GET /alerts` (`?open=1` for open ones) lists alerts.
 
 ## Configuration

@@ -166,6 +166,24 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual([a["job"] for a in alerts if a["kind"] == "missed_run"], ["broken"])
 
 
+class SwitchedOffJobTest(unittest.TestCase):
+    def test_a_job_no_longer_configured_raises_no_missed_run_alert(self):
+        db, lock, clock, sent = open_db(), threading.Lock(), Clock(), []
+        kept, removed = fixed_job("kept"), fixed_job("removed")
+        collectors.CollectorScheduler(db, lock, [kept, removed], sent.append, clock=clock)
+        collectors.run_job(db, lock, kept, clock)
+        collectors.check_missed(db, NOW + timedelta(hours=3))
+        clock.now = NOW + timedelta(hours=3)
+        restarted = collectors.CollectorScheduler(db, lock, [kept], sent.append, clock=clock)
+        collectors.run_job(db, lock, kept, clock)
+        clock.now += timedelta(hours=3)
+        collectors.run_job(db, lock, kept, clock)
+        self.assertEqual(restarted.check(), [])
+        self.assertEqual(collectors.list_alerts(db, open_only=True), [])
+        self.assertEqual([job["job"] for job in collectors.collector_status(db, clock.now)["jobs"]], ["kept", "removed"])
+        self.assertEqual(sorted(alert["job"] for alert in collectors.list_alerts(db)), ["kept", "removed"])
+
+
 class FakeGitHub:
     def __init__(self, jobs, runs):
         self._jobs, self._runs = jobs, runs
@@ -191,9 +209,9 @@ class SourceJobsTest(unittest.TestCase):
     def test_the_github_job_writes_a_daily_value_for_every_runner_okr(self):
         day = "2026-12-18"
         jobs = [
-            {"id": 1, "labels": [LABEL], "conclusion": "success", "steps": [], "status": "completed",
+            {"id": 1, "labels": [LABEL], "conclusion": "success", "steps": [], "status": "completed", "runner_name": "r",
              "created_at": f"{day}T10:00:00Z", "started_at": f"{day}T10:01:00Z", "completed_at": f"{day}T10:11:00Z"},
-            {"id": 2, "labels": [LABEL], "conclusion": "failure", "status": "completed",
+            {"id": 2, "labels": [LABEL], "conclusion": "failure", "status": "completed", "runner_name": "r",
              "steps": [{"name": "Set up job", "conclusion": "failure"}],
              "created_at": f"{day}T10:00:00Z", "started_at": f"{day}T10:02:00Z", "completed_at": f"{day}T10:03:00Z"},
         ]

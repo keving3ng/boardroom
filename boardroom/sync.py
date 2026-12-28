@@ -112,15 +112,25 @@ def queue_ask_resolved(
     outcome: str,
     telegram_user_id: str | None,
     resolved_by: str | None = None,
+    boardroom_ask_id: int | None = None,
 ) -> int:
     """Put the resolution in the outbox. The caller owns the transaction, so it is saved with the decision or not at all."""
     payload = {"ask_id": ask_id, "version": version, "outcome": outcome, "telegram_user_id": telegram_user_id,
-               "resolved_by": resolved_by, "resolved_at": utc_now()}
+               "resolved_by": resolved_by, "resolved_at": utc_now(), "boardroom_ask_id": boardroom_ask_id}
     cursor = connection.execute(
         "INSERT INTO workbench_outbox (kind, payload, created_at) VALUES (?, ?, ?)",
         (ASK_RESOLVED, json.dumps(payload), payload["resolved_at"]),
     )
     return int(cursor.lastrowid)
+
+
+def refused_resolution(connection: sqlite3.Connection, boardroom_ask_id: int) -> dict[str, str] | None:
+    row = connection.execute(
+        "SELECT last_error, failed_at FROM workbench_outbox WHERE kind = ? AND failed_at IS NOT NULL "
+        "AND json_extract(payload, '$.boardroom_ask_id') = ?",
+        (ASK_RESOLVED, boardroom_ask_id),
+    ).fetchone()
+    return None if row is None else {"state": "refused", "error": row[0], "refused_at": row[1]}
 
 
 def list_records(connection: sqlite3.Connection, resource: str, limit: int) -> list[dict[str, Any]]:
@@ -296,10 +306,11 @@ def sync_status(connection: sqlite3.Connection) -> dict[str, Any]:
         "SELECT started_at, finished_at, status, records FROM sync_runs ORDER BY id DESC LIMIT 1"
     ).fetchone()
     pending = connection.execute("SELECT COUNT(*) FROM workbench_outbox WHERE sent_at IS NULL AND failed_at IS NULL").fetchone()[0]
+    failed = connection.execute("SELECT COUNT(*) FROM workbench_outbox WHERE failed_at IS NOT NULL").fetchone()[0]
     last_run = None
     if last is not None:
         last_run = {"started_at": last[0], "finished_at": last[1], "status": last[2], "records": last[3]}
-    return {"feed": feed, "last_run": last_run, "outbox_pending": pending}
+    return {"feed": feed, "last_run": last_run, "outbox_pending": pending, "outbox_failed": failed}
 
 
 class SyncScheduler:

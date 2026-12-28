@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 import tempfile
@@ -9,7 +11,9 @@ from unittest import mock
 
 from boardroom import asks, sync, telegram, tokens
 from boardroom.server import build_server
+from boardroom.workbench import WorkbenchClient
 from tests.test_server import ServerCase
+from tests.test_sync import TOKEN, FakeWorkbench
 
 BOT_TOKEN = "123456:fake-boardroom-bot-token"
 CHAT = "-100200300"
@@ -613,6 +617,25 @@ class AskThroughTelegramTest(TelegramServerCase):
         self.bot.run_once(0)
         payload = json.loads(self.server.connection.execute("SELECT payload FROM workbench_outbox").fetchone()[0])
         self.assertEqual((payload["version"], payload["outcome"]), (3, "rejected"))
+
+    def test_a_refused_resolution_is_visible_through_the_api(self) -> None:
+        workbench = FakeWorkbench()
+        self.addCleanup(workbench.close)
+        client = WorkbenchClient(workbench.url, TOKEN, timeout=5)
+        for count, status in enumerate((403, 404, 409), start=1):
+            with self.subTest(status=status):
+                workbench.resolve_status = status
+                ask = self.ask(workbench_ask_id=f"ASK-{status}")
+                self.bot.run_once(0)
+                self.api.press(ask["id"], "approve", KEVIN)
+                self.bot.run_once(0)
+                self.assertIsNone(self.get(f"/asks/{ask['id']}")[1]["delivery"])
+                with contextlib.redirect_stderr(io.StringIO()):
+                    sync.sync_once(self.server.connection, client)
+                delivery = self.get(f"/asks/{ask['id']}")[1]["delivery"]
+                self.assertEqual(delivery["state"], "refused")
+                self.assertIn(f"HTTP {status}", delivery["error"])
+                self.assertEqual(self.get("/sync/status")[1]["outbox_failed"], count)
 
     def test_bot_thread_posts_and_records_approval(self) -> None:
         self.bot.poll_timeout = 0

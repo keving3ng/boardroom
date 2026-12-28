@@ -129,6 +129,7 @@ def get_ask(connection: sqlite3.Connection, ask_id: int) -> dict[str, Any]:
             (ask_id,),
         )
     ]
+    ask["delivery"] = sync.refused_resolution(connection, ask_id)
     return ask
 
 
@@ -211,5 +212,5 @@ def press(
     ask = get_ask(connection, ask_id)
     if outcome == "resolved" and ask["workbench_ask_id"]:
         sync.queue_ask_resolved(connection, ask["workbench_ask_id"], ask["workbench_ask_version"] or 1,
-                                ask["status"], telegram_user_id, approver_name)
+                                ask["status"], telegram_user_id, approver_name, ask_id)
     return {"outcome": outcome, "ask": ask}

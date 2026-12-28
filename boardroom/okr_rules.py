@@ -30,10 +30,12 @@ RECOVERY_MEAN = "recovery_seconds_mean"
 
 PICKUP_RULE = (
     "Pickup time of a runner-label job = started_at minus created_at (GitHub job timestamps). "
-    "Daily p50 and p90 by the UTC day the job started. Jobs that never started are counted in the detail."
+    "Daily p50 and p90 by the UTC day the job started. Skipped jobs are left out. Jobs that never got a runner "
+    "are counted in the detail."
 )
 RUNNER_LOST_MARKERS = ("lost communication with the server", "received a shutdown signal", "was not acquired by runner")
 SETUP_STEP = "Set up job"
+WAITING_STATUSES = ("queued", "waiting", "pending", "requested")
 FAILED_CONCLUSIONS = ("failure", "timed_out", "startup_failure")
 RUNNER_FAILURE_RULE = (
     "A job counts as a runner failure only if GitHub loses the runner (runner lost communication, "
@@ -119,13 +121,19 @@ def _on_label(job: dict[str, Any], label: str) -> bool:
     return label in (job.get("labels") or [])
 
 
+def _runner_start(job: dict[str, Any]) -> datetime | None:
+    if job.get("status") in WAITING_STATUSES or not job.get("runner_name"):
+        return None
+    return parse_time(job.get("started_at"))
+
+
 def pickup_rows(jobs: Iterable[dict[str, Any]], label: str, days: list[str]) -> list[dict[str, Any]]:
     waits: dict[str, list[float]] = {}
     never_started = 0
     for job in jobs:
-        if not _on_label(job, label):
+        if not _on_label(job, label) or job.get("conclusion") == "skipped":
             continue
-        created, started = parse_time(job.get("created_at")), parse_time(job.get("started_at"))
+        created, started = parse_time(job.get("created_at")), _runner_start(job)
         if created is None:
             continue
         if started is None:
@@ -292,7 +300,7 @@ def peak_queue_rows(
     for job in jobs:
         created = parse_time(job.get("created_at"))
         if _on_label(job, label) and created is not None:
-            intervals.append((created, parse_time(job.get("started_at")), parse_time(job.get("completed_at"))))
+            intervals.append((created, _runner_start(job), parse_time(job.get("completed_at"))))
     windows = peak_windows(intervals, max_runners, now)
     waits: dict[str, list[float]] = {}
     for created, started, _ in intervals:
