@@ -6,7 +6,7 @@ This repository is public. It must never contain secrets, tokens, internal hostn
 
 ## API
 
-Every route except the health checks and the `/okr` page shell needs `Authorization: Bearer <token>` with a token Boardroom minted itself. Tokens from any other issuer, including Workbench tokens, get 401. Reads need any live token; `POST` routes need the `boardroom_write` capability (403 otherwise). `boardroom_approve` is the capability for approvals. Each write records the participant that made it (`created_by` / `recorded_by`).
+Every route except the health checks, the `/okr` page shell and `GET /model-settings` needs `Authorization: Bearer <token>` with a token Boardroom minted itself. Tokens from any other issuer, including Workbench tokens, get 401. Reads need any live token; `POST` routes need the `boardroom_write` capability (403 otherwise). `boardroom_approve` is the capability for approvals. Each write records the participant that made it (`created_by` / `recorded_by`).
 
 - `GET /healthz`, `GET /readyz`: health checks, no token.
 - `GET /okr`: the OKR chart page (no token for the page itself; it asks for one and reads `GET /okr/data`, which needs a token). See [docs/okr-charts.md](docs/okr-charts.md).
@@ -22,7 +22,7 @@ Every route except the health checks and the `/okr` page shell needs `Authorizat
 - `POST /process/audit-findings` with Bullpen's `/api/audit-findings` view (`{"findings": [...]}`): stores finding ids, states, dates and evidence ids (never titles); posting it again changes nothing. `GET /process/baselines`: each process-review series' 30-day baseline, trend and whether a target can be proposed yet. See [docs/process-okrs.md](docs/process-okrs.md).
 - `POST /restarts` with `service`, `started_at`, `start_event`, optional `ready_at` and `end_event`: a runner or controller restart, for the time-to-recover OKR.
 - `POST /asks` with `question`, optional `detail`, `topic` (default `Boardroom`) and `workbench_ask_id` (with `workbench_ask_version`, default 1); `GET /asks?status=open`, `GET /asks/{id}`: Ask records. The Boardroom Telegram bot posts each ask into its Boardroom topic with Approve and Reject buttons; only the approver's Telegram id can decide. See [docs/telegram-asks.md](docs/telegram-asks.md).
-- `GET /model-settings`: the model chosen for each role, the allowed choices and recent changes. Any live token.
+- `GET /model-settings`: the model chosen for each role, the allowed choices and recent changes. No token needed.
 - `POST /model-settings` with `role`, `model`, `base_revision`, and `POST /model-settings/undo` with `base_revision`: only the participant `kevin` holding `model_settings`. The owner key is the one whose SHA-256 is in `boardroom/owner_key.sha256`; without that file there is none. A stale `base_revision` answers 409.
 - `GET /telegram/status`: whether the bot is on, its topics, asks waiting to be posted, last poll and last error.
 - `POST /asks/{ask_id}/resolve` with `resolution`: needs `boardroom_approve`. Does not decide asks yet: it always answers 409 and changes nothing. Answer in Telegram.
@@ -48,6 +48,6 @@ Cut-over from Workbench tokens (done by hand, in this order):
 
 1. Mint `chief-of-staff` (`boardroom_write`) and `bullpen` (`boardroom_write boardroom_approve`) in the live Boardroom and put each token in the vault.
 2. Point Chief of Staff and Bullpen at Boardroom with their new tokens and check `GET /whoami` returns their participant.
-3. Revoke their old Workbench tokens in Workbench. Boardroom already refuses Workbench tokens on every route except the health checks and the `/okr` page shell.
+3. Revoke their old Workbench tokens in Workbench. Boardroom already refuses Workbench tokens on every route except the health checks, the `/okr` page shell and `GET /model-settings`.
 
 Run tests with `python3 -m unittest discover -s tests`. Before adding or cutting a test, read [docs/test-value-review.md](docs/test-value-review.md): name the failure it catches, cite existing coverage first, prove a new test red/green. The suite has no size or count cap; do not add one.

@@ -18,9 +18,10 @@ class ModelSettingsTest(ServerCase):
     def change(self, body: dict[str, object], token: str, path: str = "/model-settings") -> tuple[int, dict]:
         return self.request(path, json.dumps(body).encode("utf-8"), token)
 
-    def test_agent_tokens_read_but_cannot_change(self) -> None:
+    def test_anyone_reads_but_agent_tokens_cannot_change(self) -> None:
         body = {"role": "leon", "model": "haiku", "base_revision": 0}
-        self.assertEqual(self.request("/model-settings", token=self.agent)[1]["models"]["leon"], "opus")
+        self.assertEqual(self.request("/model-settings")[1]["models"]["leon"], "opus")
+        self.assertEqual(self.change(body, "")[0], 401)
         self.assertEqual(self.change(body, self.agent)[0], 403)
         self.assertEqual(self.change({"base_revision": 0}, self.agent, "/model-settings/undo")[0], 403)
         self.assertEqual(self.get("/model-settings")[1]["revision"], 0)

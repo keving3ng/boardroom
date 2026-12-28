@@ -116,7 +116,7 @@ def make_handler(
             elif path == "/process/baselines":
                 self.respond(OK, lambda: self.read(lambda: locked(process_review.baselines, charts.SERIES)))
             elif path == "/model-settings":
-                self.respond(OK, lambda: self.read(lambda: locked(model_settings.current_settings)))
+                self.respond(OK, lambda: locked(model_settings.current_settings))
             elif path == "/telegram/status":
                 self.respond(OK, lambda: self.read(lambda: locked(telegram.telegram_status, bot)))
             else:
