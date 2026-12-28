@@ -32,6 +32,7 @@ class SuppliedVariablesTest(unittest.TestCase):
         scheduler = server.sync_scheduler
         sync.sync_once(scheduler.connection, scheduler.source, scheduler.lock)
         self.assertEqual(sync.sync_status(server.connection)["last_run"]["status"], "ok")
+        self.assertEqual({auth for _, _, auth in workbench.requests}, {f"Bearer {TOKEN}"})
 
     def test_tokens_without_address_and_ids_start_with_both_off(self):
         for ids in ({}, {telegram.CHAT_ID_ENV: CHAT}, {telegram.APPROVER_ID_ENV: KEVIN}):
