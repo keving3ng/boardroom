@@ -1,6 +1,6 @@
 # Workbench sync
 
-Boardroom pulls from Workbench on a schedule. Workbench never writes into Boardroom. The only thing Boardroom sends back is an ask resolution when an ask is decided in Boardroom.
+Boardroom pulls from Workbench on a schedule. Workbench never writes into Boardroom. The only thing Boardroom sends back is an ask resolution when an ask is decided in Boardroom. It reads Workbench's open asks only before resending a refused one.
 
 ## Configuration
 
@@ -48,7 +48,9 @@ Authorization: Bearer <token with boardroom_approve>
 - The version is the Workbench ask's version, given as `workbench_ask_version` when the ask is created in Boardroom (default 1). A stale version is a 409 in Workbench.
 - `approver` is stored by Workbench only as the caller reports it (BENCH-308).
 - With a token, Workbench accepts a resolution only when `telegram_user_id` matches its `WORKBENCH_KEVIN_TELEGRAM_ID`; without it the answer is 403. `approver` does not replace it.
-- A 4xx answer other than 401, 408 and 429 is a refusal: the outbox row gets `failed_at` and `last_error`, one line with the ask id and status code is logged, and it is not sent again. `GET /asks/{id}` then shows `delivery` with `state` `refused`, `error` and `refused_at` (it is null otherwise), and `GET /sync/status` counts it in `outbox_failed`. The Telegram message is not edited. A 401 (the token was not accepted), 408, 429, 5xx, timeout or connection error is retried on the next run.
+- A 4xx answer other than 401, 408 and 429 is a refusal. A refusal that stands gives the outbox row `failed_at` and `last_error`, logs a line with the ask id, and is never sent again. `GET /asks/{id}` then shows `delivery` with `state` `refused`, `error` and `refused_at`, and `GET /sync/status` counts it in `outbox_failed`. The Telegram message is not edited.
+- One automatic resend (BOARDROOM-23): after a 404 or 409, `delivery.state` is `resend_pending`, and on a later run Boardroom reads `GET /api/boardroom/asks`. It posts the identical request once more only if the same ask id is listed with the same version (Workbench never edits an ask's text or options), the approver has not since answered the other way in Boardroom, and no resend was tried before. Otherwise the refusal stands. So a superseded, withdrawn, expired or already answered ask is never resent, and neither is a question Workbench does not list (it lists one at a time). If the list cannot be read for a transient reason it is read again next run. If the one resend fails for any reason, it stands. 400, 403 and other refusals are never resent. Refusals recorded before this rule stay as they are.
+- A 401 (the token was not accepted), 408, 429, 5xx, timeout or connection error is retried on the next run.
 
 ## How it runs
 

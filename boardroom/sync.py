@@ -14,6 +14,7 @@ import sqlite3
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Protocol
 
@@ -27,6 +28,8 @@ ASK_RESOLVED = "ask_resolved"
 ID_COLLATION = "workbench_id"
 CLIENT_ERROR_STATUSES = range(400, 500)
 RETRYABLE_CLIENT_STATUSES = (401, 408, 429)
+RESENDABLE_STATUSES = (404, 409)
+OUTBOX_ADDED_COLUMNS = ("failed_at", "first_refused_at", "resent_at", "contradicted_at")
 
 SYNC_SCHEMA = """
 CREATE TABLE IF NOT EXISTS workbench_records (
@@ -59,7 +62,10 @@ CREATE TABLE IF NOT EXISTS workbench_outbox (
     sent_at TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
-    failed_at TEXT
+    failed_at TEXT,
+    first_refused_at TEXT,
+    resent_at TEXT,
+    contradicted_at TEXT
 );
 """
 
@@ -68,6 +74,19 @@ class Source(Protocol):
     def changes(self, cursor: str | None, limit: int) -> dict[str, Any]: ...
 
     def resolve_ask(self, ask_id: str, version: int, outcome: str, approver: str | None) -> None: ...
+
+    def open_asks(self) -> list[dict[str, Any]]: ...
+
+
+@dataclass(frozen=True)
+class QueuedResolution:
+    row_id: int
+    ask_id: str
+    version: int
+    outcome: str
+    telegram_user_id: str | None
+    first_refused_at: str | None
+    resent_at: str | None
 
 
 def utc_now() -> str:
@@ -78,14 +97,15 @@ def ensure_sync_schema(connection: sqlite3.Connection) -> None:
     """Create the sync tables and register the id collation; the collation lives on the connection, not in the file."""
     connection.create_collation(ID_COLLATION, compare_ids)
     connection.executescript(SYNC_SCHEMA)
-    add_outbox_failed_at(connection)
+    add_outbox_columns(connection)
     connection.commit()
 
 
-def add_outbox_failed_at(connection: sqlite3.Connection) -> None:
+def add_outbox_columns(connection: sqlite3.Connection) -> None:
     columns = [row[1] for row in connection.execute("PRAGMA table_info(workbench_outbox)")]
-    if "failed_at" not in columns:
-        connection.execute("ALTER TABLE workbench_outbox ADD COLUMN failed_at TEXT")
+    for column in OUTBOX_ADDED_COLUMNS:
+        if column not in columns:
+            connection.execute(f"ALTER TABLE workbench_outbox ADD COLUMN {column} TEXT")
 
 
 def is_refusal(error: WorkbenchError) -> bool:
@@ -124,13 +144,26 @@ def queue_ask_resolved(
     return int(cursor.lastrowid)
 
 
+def forbid_resend(connection: sqlite3.Connection, boardroom_ask_id: int) -> None:
+    connection.execute(
+        "UPDATE workbench_outbox SET contradicted_at = ? WHERE kind = ? AND sent_at IS NULL "
+        "AND json_extract(payload, '$.boardroom_ask_id') = ?",
+        (utc_now(), ASK_RESOLVED, boardroom_ask_id),
+    )
+
+
 def refused_resolution(connection: sqlite3.Connection, boardroom_ask_id: int) -> dict[str, str] | None:
     row = connection.execute(
-        "SELECT last_error, failed_at FROM workbench_outbox WHERE kind = ? AND failed_at IS NOT NULL "
+        "SELECT last_error, failed_at, first_refused_at FROM workbench_outbox WHERE kind = ? AND sent_at IS NULL "
+        "AND (failed_at IS NOT NULL OR first_refused_at IS NOT NULL) "
         "AND json_extract(payload, '$.boardroom_ask_id') = ?",
         (ASK_RESOLVED, boardroom_ask_id),
     ).fetchone()
-    return None if row is None else {"state": "refused", "error": row[0], "refused_at": row[1]}
+    if row is None:
+        return None
+    error, failed_at, first_refused_at = row
+    state = "refused" if failed_at else "resend_pending"
+    return {"state": state, "error": error, "refused_at": first_refused_at or failed_at}
 
 
 def list_records(connection: sqlite3.Connection, resource: str, limit: int) -> list[dict[str, Any]]:
@@ -242,37 +275,125 @@ def pull_feed(
     return counts
 
 
+def queued_resolutions(connection: sqlite3.Connection) -> list[QueuedResolution]:
+    rows = connection.execute(
+        "SELECT id, payload, first_refused_at, resent_at FROM workbench_outbox "
+        "WHERE kind = ? AND sent_at IS NULL AND failed_at IS NULL ORDER BY id",
+        (ASK_RESOLVED,),
+    ).fetchall()
+    queued = []
+    for row_id, payload, first_refused_at, resent_at in rows:
+        event = json.loads(payload)
+        queued.append(QueuedResolution(
+            row_id, event["ask_id"], event.get("version") or 1, event.get("outcome") or event.get("resolution"),
+            event.get("telegram_user_id"), first_refused_at, resent_at,
+        ))
+    return queued
+
+
+def post_resolution(source: Source, item: QueuedResolution) -> None:
+    source.resolve_ask(item.ask_id, item.version, item.outcome, item.telegram_user_id)
+
+
+def mark_sent(connection: sqlite3.Connection, item: QueuedResolution) -> None:
+    connection.execute(
+        "UPDATE workbench_outbox SET attempts = attempts + 1, sent_at = ?, last_error = NULL WHERE id = ?",
+        (utc_now(), item.row_id),
+    )
+
+
+def mark_refused(connection: sqlite3.Connection, item: QueuedResolution) -> None:
+    connection.execute("UPDATE workbench_outbox SET failed_at = ? WHERE id = ?", (utc_now(), item.row_id))
+
+
+def record_failed_post(connection: sqlite3.Connection, item: QueuedResolution, error: WorkbenchError) -> None:
+    connection.execute(
+        "UPDATE workbench_outbox SET attempts = attempts + 1, last_error = ? WHERE id = ?",
+        (str(error), item.row_id),
+    )
+
+
+def log_refusal(item: QueuedResolution, detail: str) -> None:
+    print(f"workbench refused ask {item.ask_id!r}: {detail}", file=sys.stderr)
+
+
+def send_first_time(
+    connection: sqlite3.Connection, source: Source, item: QueuedResolution, guard: threading.Lock
+) -> bool:
+    try:
+        post_resolution(source, item)
+    except WorkbenchError as error:
+        with guard, connection:
+            record_failed_post(connection, item, error)
+            if error.status in RESENDABLE_STATUSES:
+                connection.execute(
+                    "UPDATE workbench_outbox SET first_refused_at = ? WHERE id = ?", (utc_now(), item.row_id)
+                )
+            elif is_refusal(error):
+                mark_refused(connection, item)
+        if error.status in RESENDABLE_STATUSES:
+            log_refusal(item, f"HTTP {error.status}; may resend once")
+        elif is_refusal(error):
+            log_refusal(item, f"HTTP {error.status}; not retrying")
+        return False
+    with guard, connection:
+        mark_sent(connection, item)
+    return True
+
+
+def answered_differently(connection: sqlite3.Connection, item: QueuedResolution) -> bool:
+    row = connection.execute(
+        "SELECT 1 FROM workbench_outbox WHERE kind = ? AND ("
+        "(id = ? AND contradicted_at IS NOT NULL) OR "
+        "(id > ? AND json_extract(payload, '$.ask_id') = ? AND json_extract(payload, '$.outcome') != ?))",
+        (ASK_RESOLVED, item.row_id, item.row_id, item.ask_id, item.outcome),
+    ).fetchone()
+    return row is not None
+
+
+def is_still_open(source: Source, item: QueuedResolution) -> bool:
+    return any(ask["id"] == item.ask_id and ask["body"]["version"] == item.version for ask in source.open_asks())
+
+
+def resend_once(
+    connection: sqlite3.Connection, source: Source, item: QueuedResolution, guard: threading.Lock
+) -> bool:
+    try:
+        allowed = item.resent_at is None and is_still_open(source, item)
+    except WorkbenchError as error:
+        if not is_refusal(error):
+            return False
+        allowed = False
+    with guard, connection:
+        allowed = allowed and not answered_differently(connection, item)
+        if allowed:
+            connection.execute("UPDATE workbench_outbox SET resent_at = ? WHERE id = ?", (utc_now(), item.row_id))
+        else:
+            mark_refused(connection, item)
+    if not allowed:
+        log_refusal(item, "not resending")
+        return False
+    try:
+        post_resolution(source, item)
+    except WorkbenchError as error:
+        with guard, connection:
+            record_failed_post(connection, item, error)
+            mark_refused(connection, item)
+        log_refusal(item, "the one resend failed; not retrying")
+        return False
+    with guard, connection:
+        mark_sent(connection, item)
+    return True
+
+
 def flush_outbox(connection: sqlite3.Connection, source: Source, lock: threading.Lock | None = None) -> int:
     guard = lock or threading.Lock()
-    sent = 0
     with guard:
-        rows = connection.execute(
-            "SELECT id, kind, payload FROM workbench_outbox WHERE sent_at IS NULL AND failed_at IS NULL ORDER BY id"
-        ).fetchall()
-    for row_id, kind, payload in rows:
-        if kind != ASK_RESOLVED:
-            continue
-        event = json.loads(payload)
-        # Events queued before BOARDROOM-14 carry "resolution" and no version; Workbench's first version is 1.
-        outcome = event.get("outcome") or event.get("resolution")
-        try:
-            source.resolve_ask(event["ask_id"], event.get("version") or 1, outcome, event.get("telegram_user_id"))
-        except WorkbenchError as error:
-            refused = is_refusal(error)
-            with guard, connection:
-                connection.execute(
-                    "UPDATE workbench_outbox SET attempts = attempts + 1, last_error = ?, failed_at = ? WHERE id = ?",
-                    (str(error), utc_now() if refused else None, row_id),
-                )
-            if refused:
-                print(f"workbench refused ask {event['ask_id']!r}: HTTP {error.status}; not retrying", file=sys.stderr)
-            continue
-        with guard, connection:
-            connection.execute(
-                "UPDATE workbench_outbox SET attempts = attempts + 1, sent_at = ?, last_error = NULL WHERE id = ?",
-                (utc_now(), row_id),
-            )
-        sent += 1
+        queued = queued_resolutions(connection)
+    sent = 0
+    for item in queued:
+        send = send_first_time if item.first_refused_at is None else resend_once
+        sent += send(connection, source, item, guard)
     return sent
 
 

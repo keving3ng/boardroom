@@ -632,10 +632,30 @@ class AskThroughTelegramTest(TelegramServerCase):
                 self.assertIsNone(self.get(f"/asks/{ask['id']}")[1]["delivery"])
                 with contextlib.redirect_stderr(io.StringIO()):
                     sync.sync_once(self.server.connection, client)
+                    sync.sync_once(self.server.connection, client)
                 delivery = self.get(f"/asks/{ask['id']}")[1]["delivery"]
                 self.assertEqual(delivery["state"], "refused")
                 self.assertIn(f"HTTP {status}", delivery["error"])
                 self.assertEqual(self.get("/sync/status")[1]["outbox_failed"], count)
+
+    def test_pressing_the_other_button_after_a_refusal_stops_the_resend(self) -> None:
+        workbench = FakeWorkbench()
+        self.addCleanup(workbench.close)
+        client = WorkbenchClient(workbench.url, TOKEN, timeout=5)
+        workbench.open_asks = [{"id": "ASK-7", "body": {"version": 1}}]
+        workbench.resolve_status = 409
+        ask = self.ask(workbench_ask_id="ASK-7")
+        self.bot.run_once(0)
+        self.api.press(ask["id"], "approve", KEVIN)
+        self.bot.run_once(0)
+        with contextlib.redirect_stderr(io.StringIO()):
+            sync.sync_once(self.server.connection, client)
+            self.api.press(ask["id"], "reject", KEVIN)
+            self.bot.run_once(0)
+            workbench.resolve_status = None
+            sync.sync_once(self.server.connection, client)
+        self.assertEqual(workbench.resolutions, [])
+        self.assertEqual(self.get(f"/asks/{ask['id']}")[1]["delivery"]["state"], "refused")
 
     def test_bot_thread_posts_and_records_approval(self) -> None:
         self.bot.poll_timeout = 0

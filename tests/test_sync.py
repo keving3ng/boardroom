@@ -23,6 +23,7 @@ from boardroom.sync import (
     list_records,
     pull_feed,
     queue_ask_resolved,
+    refused_resolution,
     sync_status,
     record,
     sync_once,
@@ -50,6 +51,8 @@ class FakeWorkbench:
         self.requests: list[tuple[str, str, str | None]] = []
         self.issued: list[str] = []
         self.resolve_status: int | None = None
+        self.open_asks: list[dict[str, Any]] = []
+        self.open_asks_status = 200
         self.lock = threading.Lock()
         fake = self
 
@@ -57,6 +60,9 @@ class FakeWorkbench:
             def do_GET(self) -> None:
                 fake.requests.append(("GET", self.path, self.headers.get("Authorization")))
                 parsed = urllib.parse.urlparse(self.path)
+                if parsed.path == "/api/boardroom/asks":
+                    self.reply(fake.open_asks_status, {"items": fake.open_asks})
+                    return
                 if parsed.path != "/api/boardroom/sync":
                     self.reply(404, {"error": "Not found"})
                     return
@@ -345,7 +351,8 @@ class AskResolvedTest(SyncTestCase):
                 self.assertEqual(sync_status(self.connection)["outbox_pending"], 1)
 
     def test_an_outbox_created_before_failed_rows_existed_gains_the_column(self) -> None:
-        self.connection.execute("ALTER TABLE workbench_outbox DROP COLUMN failed_at")
+        for column in ("failed_at", "first_refused_at", "resent_at", "contradicted_at"):
+            self.connection.execute(f"ALTER TABLE workbench_outbox DROP COLUMN {column}")
         queue_ask_resolved(self.connection, "BR-6", 1, "approved", "111")
 
         ensure_sync_schema(self.connection)
@@ -361,6 +368,107 @@ class AskResolvedTest(SyncTestCase):
         self.assertEqual(flush_outbox(self.connection, self.client), 1)
 
         self.assertEqual(self.workbench.resolutions, [("BR-3", {"version": 1, "outcome": "approved"})])
+
+
+class ResendTest(SyncTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        queue_ask_resolved(self.connection, "BR-7", 2, "approved", "111", "kevin", 1)
+        self.workbench.open_asks = [{"id": "BR-7", "body": {"version": 2}}]
+
+    def flush(self) -> int:
+        with contextlib.redirect_stderr(io.StringIO()):
+            return flush_outbox(self.connection, self.client)
+
+    def refuse_first_send(self, status: int = 409) -> None:
+        self.workbench.resolve_status = status
+        self.assertEqual(self.flush(), 0)
+        self.workbench.resolve_status = None
+
+    def posts(self) -> int:
+        return sum(1 for method, _, _ in self.workbench.requests if method == "POST")
+
+    def delivery_state(self) -> str | None:
+        delivery = refused_resolution(self.connection, 1)
+        return None if delivery is None else delivery["state"]
+
+    def assert_stands(self, posts: int = 1) -> None:
+        self.assertEqual(self.flush(), 0)
+        self.assertEqual(self.flush(), 0)
+        self.assertEqual(self.posts(), posts)
+        self.assertEqual(self.delivery_state(), "refused")
+        self.assertEqual(sync_status(self.connection)["outbox_failed"], 1)
+
+    def test_an_unchanged_open_ask_gets_the_identical_answer_once_more(self) -> None:
+        for status in (404, 409):
+            with self.subTest(status=status):
+                self.connection.execute("UPDATE workbench_outbox SET sent_at = NULL, first_refused_at = NULL, "
+                                        "resent_at = NULL")
+                self.workbench.resolutions.clear()
+                self.refuse_first_send(status)
+                self.assertEqual(self.delivery_state(), "resend_pending")
+
+                self.assertEqual(self.flush(), 1)
+                self.assertEqual(self.flush(), 0)
+
+                self.assertEqual(self.workbench.resolutions, [
+                    ("BR-7", {"version": 2, "outcome": "approved", "approver": "111", "telegram_user_id": "111"})])
+                self.assertIsNone(self.delivery_state())
+
+    def test_an_ask_no_longer_open_at_that_version_is_not_resent(self) -> None:
+        cases = {
+            "superseded, withdrawn, expired or answered": [],
+            "another version": [{"id": "BR-7", "body": {"version": 3}}],
+            "replaced by a new ask": [{"id": "BR-9", "body": {"version": 2}}],
+        }
+        for name, open_asks in cases.items():
+            with self.subTest(name):
+                self.connection.execute("UPDATE workbench_outbox SET first_refused_at = NULL, failed_at = NULL")
+                self.workbench.requests.clear()
+                self.refuse_first_send()
+                self.workbench.open_asks = open_asks
+                self.assert_stands()
+
+    def test_a_later_different_answer_to_the_same_ask_stops_the_resend(self) -> None:
+        self.refuse_first_send()
+        queue_ask_resolved(self.connection, "BR-7", 2, "rejected", "111", "kevin", 2)
+        self.workbench.resolve_status = 403
+
+        self.assertEqual(self.flush(), 0)
+
+        self.assertEqual(self.posts(), 2)
+        self.assertEqual(self.delivery_state(), "refused")
+
+    def test_a_second_refusal_stands(self) -> None:
+        self.refuse_first_send()
+        self.workbench.resolve_status = 409
+        self.assert_stands(posts=2)
+
+    def test_a_resend_that_fails_in_transit_is_not_tried_again(self) -> None:
+        self.refuse_first_send()
+        self.workbench.resolve_status = 503
+        self.assert_stands(posts=2)
+
+    def test_a_resend_interrupted_before_its_result_was_saved_is_not_repeated(self) -> None:
+        self.refuse_first_send()
+        self.connection.execute("UPDATE workbench_outbox SET resent_at = '2026-12-28T00:00:00Z'")
+        self.assert_stands()
+
+    def test_refusals_a_resend_cannot_fix_are_never_resent(self) -> None:
+        for status in (400, 403):
+            with self.subTest(status=status):
+                self.connection.execute("UPDATE workbench_outbox SET failed_at = NULL")
+                self.workbench.requests.clear()
+                self.refuse_first_send(status)
+                self.assert_stands()
+
+    def test_an_unreadable_open_list_waits_and_a_refused_one_stands(self) -> None:
+        self.refuse_first_send()
+        self.workbench.open_asks_status = 503
+        self.assertEqual(self.flush(), 0)
+        self.assertEqual(self.delivery_state(), "resend_pending")
+        self.workbench.open_asks_status = 403
+        self.assert_stands()
 
 
 class ScheduledSyncTest(unittest.TestCase):

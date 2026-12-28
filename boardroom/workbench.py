@@ -15,6 +15,7 @@ URL_ENV = "WORKBENCH_URL"
 TOKEN_FILE_ENV = "WORKBENCH_TOKEN_FILE"
 DEFAULT_TIMEOUT = 30.0
 SYNC_PATH = "/api/boardroom/sync"
+OPEN_ASKS_PATH = "/api/boardroom/asks"
 RESOLVE_PATH = "/api/boardroom/asks/{ask_id}/resolve"
 FEED_STREAMS = ("tasks", "events", "runs")
 # What Boardroom stores and lists. The feed fills tasks, task_events, usage (dispatch events) and
@@ -55,6 +56,18 @@ class WorkbenchClient:
         if not isinstance(body.get("more", False), bool):
             raise WorkbenchError("sync: more is not true or false")
         return body
+
+    def open_asks(self) -> list[dict[str, Any]]:
+        body = self._request("GET", OPEN_ASKS_PATH, None)
+        items = body.get("items") if isinstance(body, dict) else None
+        if not isinstance(items, list):
+            raise WorkbenchError("asks: response has no items list")
+        for ask in items:
+            if not isinstance(ask, dict) or "id" not in ask or not isinstance(ask.get("body"), dict):
+                raise WorkbenchError("asks: an ask has no id or body")
+            if "version" not in ask["body"]:
+                raise WorkbenchError("asks: an ask has no version")
+        return items
 
     def resolve_ask(self, ask_id: str, version: int, outcome: str, approver: str | None) -> None:
         payload: dict[str, Any] = {"version": version, "outcome": outcome}
