@@ -368,6 +368,15 @@ def is_still_open(source: Source, item: QueuedResolution) -> bool:
     return any(ask["id"] == item.ask_id and ask["body"]["version"] == item.version for ask in source.open_asks())
 
 
+def claim_the_one_resend(connection: sqlite3.Connection, item: QueuedResolution) -> bool:
+    cursor = connection.execute(
+        "UPDATE workbench_outbox SET resent_at = ? "
+        "WHERE id = ? AND resent_at IS NULL AND sent_at IS NULL AND failed_at IS NULL",
+        (utc_now(), item.row_id),
+    )
+    return cursor.rowcount == 1
+
+
 def resend_once(
     connection: sqlite3.Connection, source: Source, item: QueuedResolution, guard: threading.Lock
 ) -> bool:
@@ -379,9 +388,9 @@ def resend_once(
         allowed = False
     with guard, connection:
         allowed = allowed and not answered_differently(connection, item)
-        if allowed:
-            connection.execute("UPDATE workbench_outbox SET resent_at = ? WHERE id = ?", (utc_now(), item.row_id))
-        else:
+        if allowed and not claim_the_one_resend(connection, item):
+            return False
+        if not allowed:
             mark_refused(connection, item)
     if not allowed:
         log_refusal(item, "not resending")
