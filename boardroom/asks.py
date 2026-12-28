@@ -235,7 +235,7 @@ def press(
         outcome = "not_approver"
     elif before["status"] == OPEN and not showed_the_question(before, message):
         outcome = "not_shown"
-        sync.forbid_resend_against(connection, before["workbench_ask_id"], ACTIONS[action])
+        sync.forbid_send_against(connection, before["workbench_ask_id"], ACTIONS[action])
     else:
         cursor = connection.execute(
             "UPDATE asks SET status = ?, resolved_at = ?, resolved_by = ?, resolved_telegram_id = ? "
@@ -249,7 +249,7 @@ def press(
     )
     ask = get_ask(connection, ask_id)
     if outcome == "already_resolved" and ask["workbench_ask_id"]:
-        sync.forbid_resend_against(connection, ask["workbench_ask_id"], ACTIONS[action])
+        sync.forbid_send_against(connection, ask["workbench_ask_id"], ACTIONS[action])
     if outcome == "resolved" and ask["workbench_ask_id"]:
         sync.queue_ask_resolved(connection, ask["workbench_ask_id"], ask["workbench_ask_version"] or 1,
                                 ask["status"], telegram_user_id, approver_name, ask_id)

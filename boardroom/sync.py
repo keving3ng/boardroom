@@ -27,6 +27,7 @@ MAX_PAGES_PER_RUN = 500
 ASK_RESOLVED = "ask_resolved"
 ID_COLLATION = "workbench_id"
 UNSHOWN_ERROR = "not sent: decided before Boardroom showed the Workbench question"
+CONTRADICTED_ERROR = "not sent: the approver answered the other way"
 CLIENT_ERROR_STATUSES = range(400, 500)
 RETRYABLE_CLIENT_STATUSES = (401, 408, 429)
 RESENDABLE_STATUSES = (404, 409)
@@ -156,8 +157,8 @@ def queue_ask_resolved(
     return int(cursor.lastrowid)
 
 
-def forbid_resend_against(connection: sqlite3.Connection, workbench_ask_id: str, outcome: str) -> None:
-    """The approver answered the other way, so an unsent answer to the same Workbench ask is not sent again."""
+def forbid_send_against(connection: sqlite3.Connection, workbench_ask_id: str, outcome: str) -> None:
+    """The approver answered the other way, so an unsent answer to the same Workbench ask is never sent."""
     connection.execute(
         "UPDATE workbench_outbox SET contradicted_at = ? WHERE kind = ? AND sent_at IS NULL "
         "AND json_extract(payload, '$.ask_id') = ? AND json_extract(payload, '$.outcome') != ?",
@@ -310,7 +311,7 @@ def post_resolution(source: Source, item: QueuedResolution) -> None:
 
 def mark_sent(connection: sqlite3.Connection, item: QueuedResolution) -> None:
     connection.execute(
-        "UPDATE workbench_outbox SET attempts = attempts + 1, sent_at = ?, last_error = NULL WHERE id = ?",
+        "UPDATE workbench_outbox SET attempts = attempts + 1, sent_at = ?, failed_at = NULL, last_error = NULL WHERE id = ?",
         (utc_now(), item.row_id),
     )
 
@@ -333,6 +334,13 @@ def log_refusal(item: QueuedResolution, detail: str) -> None:
 def send_first_time(
     connection: sqlite3.Connection, source: Source, item: QueuedResolution, guard: threading.Lock
 ) -> bool:
+    with guard, connection:
+        contradicted = answered_differently(connection, item)
+        if contradicted:
+            hold_back(connection, item)
+    if contradicted:
+        print(f"not sending the answer to ask {item.ask_id!r}: answered the other way", file=sys.stderr)
+        return False
     try:
         post_resolution(source, item)
     except WorkbenchError as error:
@@ -362,6 +370,13 @@ def answered_differently(connection: sqlite3.Connection, item: QueuedResolution)
         (ASK_RESOLVED, item.row_id, item.row_id, item.ask_id, item.outcome),
     ).fetchone()
     return row is not None
+
+
+def hold_back(connection: sqlite3.Connection, item: QueuedResolution) -> None:
+    connection.execute(
+        "UPDATE workbench_outbox SET failed_at = ?, last_error = ? WHERE id = ? AND sent_at IS NULL",
+        (utc_now(), CONTRADICTED_ERROR, item.row_id),
+    )
 
 
 def is_still_open(source: Source, item: QueuedResolution) -> bool:

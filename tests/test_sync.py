@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from boardroom import sync, tokens
+from boardroom import asks, sync, tokens
 from boardroom.server import build_server
 from boardroom.store import open_store
 from boardroom.sync import (
@@ -511,6 +511,99 @@ class ResendTest(SyncTestCase):
         self.assertEqual(self.delivery_state(), "resend_pending")
         self.workbench.open_asks_status = 403
         self.assert_stands()
+
+
+class ContradictedAnswerTest(SyncTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.directory = tempfile.TemporaryDirectory()
+        self.database = str(Path(self.directory.name) / "boardroom.db")
+        self.open_database()
+
+    def tearDown(self) -> None:
+        super().tearDown()
+        self.directory.cleanup()
+
+    def open_database(self) -> None:
+        self.connection.close()
+        self.connection = open_store(self.database)
+        ensure_sync_schema(self.connection)
+        asks.ensure_ask_schema(self.connection)
+
+    def shown_ask(self, message_id: int) -> int:
+        fields = {"question": "Ship it?", "workbench_ask_id": "BR-7", "workbench_ask_version": 2}
+        ask_id = asks.create_ask(self.connection, fields, "bullpen")["id"]
+        asks.mark_posted(self.connection, ask_id, "chat", 1, message_id, "Ship it?")
+        return ask_id
+
+    def press(self, ask_id: int, action: str, message_id: int) -> None:
+        with self.connection:
+            asks.press(self.connection, ask_id, action, "111", "111", "kevin", ("chat", message_id))
+
+    def flush(self, status: int | None = None) -> None:
+        self.workbench.resolve_status = status
+        with contextlib.redirect_stderr(io.StringIO()):
+            flush_outbox(self.connection, self.client)
+        self.workbench.resolve_status = None
+
+    def posts(self) -> int:
+        return sum(1 for method, _, _ in self.workbench.requests if method == "POST")
+
+    def sent_outcomes(self) -> list[str]:
+        return [body["outcome"] for _, body in self.workbench.resolutions]
+
+    def test_an_unsent_answer_is_held_back_after_the_other_button_on_the_same_message(self) -> None:
+        cases = [(first, other, failure, pressed_on)
+                 for first, other in (("approve", "reject"), ("reject", "approve"))
+                 for failure in (None, 401, 408, 429, 503, 404, 409)
+                 for pressed_on in (1, 99)]
+        for first, other, failure, pressed_on in cases:
+            with self.subTest(first=first, failure=failure, pressed_on=pressed_on):
+                self.connection.execute("DELETE FROM workbench_outbox")
+                self.workbench.requests.clear()
+                self.workbench.open_asks = [{"id": "BR-7", "body": {"version": 2}}]
+                ask_id = self.shown_ask(1)
+                self.press(ask_id, first, 1)
+                if failure:
+                    self.flush(failure)
+                attempted = self.posts()
+                self.press(ask_id, other, pressed_on)
+                self.open_database()
+
+                self.flush()
+                self.flush()
+
+                self.assertEqual(self.posts(), attempted)
+                self.assertEqual(refused_resolution(self.connection, ask_id)["state"], "refused")
+                self.assertEqual(sync_status(self.connection)["outbox_pending"], 0)
+
+    def test_only_the_latest_answer_is_sent_when_two_messages_disagree(self) -> None:
+        for first, other, expected in (("approve", "reject", "rejected"), ("reject", "approve", "approved")):
+            with self.subTest(first=first):
+                self.connection.execute("DELETE FROM workbench_outbox")
+                self.workbench.resolutions.clear()
+                earlier, later = self.shown_ask(1), self.shown_ask(2)
+                self.press(earlier, first, 1)
+                self.flush(503)
+                self.press(later, other, 2)
+                self.open_database()
+
+                self.flush()
+
+                self.assertEqual(self.sent_outcomes(), [expected])
+                self.assertEqual(refused_resolution(self.connection, earlier)["error"], sync.CONTRADICTED_ERROR)
+
+    def test_an_answer_that_did_go_out_is_not_left_marked_as_failed(self) -> None:
+        self.press(self.shown_ask(1), "approve", 1)
+        connection = self.connection
+
+        class MarkedFailedMeanwhile:
+            def resolve_ask(self, *args: Any) -> None:
+                connection.execute("UPDATE workbench_outbox SET failed_at = 'other process'")
+
+        flush_outbox(connection, MarkedFailedMeanwhile())
+
+        self.assertEqual(sync_status(connection)["outbox_failed"], 0)
 
 
 class ScheduledSyncTest(unittest.TestCase):
