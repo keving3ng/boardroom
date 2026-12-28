@@ -156,14 +156,6 @@ def queue_ask_resolved(
     return int(cursor.lastrowid)
 
 
-def forbid_resend(connection: sqlite3.Connection, boardroom_ask_id: int) -> None:
-    connection.execute(
-        "UPDATE workbench_outbox SET contradicted_at = ? WHERE kind = ? AND sent_at IS NULL "
-        "AND json_extract(payload, '$.boardroom_ask_id') = ?",
-        (utc_now(), ASK_RESOLVED, boardroom_ask_id),
-    )
-
-
 def forbid_resend_against(connection: sqlite3.Connection, workbench_ask_id: str, outcome: str) -> None:
     """The approver answered the other way, so an unsent answer to the same Workbench ask is not sent again."""
     connection.execute(

@@ -248,8 +248,8 @@ def press(
         (ask_id, telegram_user_id, action, outcome, now),
     )
     ask = get_ask(connection, ask_id)
-    if outcome == "already_resolved" and ACTIONS[action] != ask["status"]:
-        sync.forbid_resend(connection, ask_id)
+    if outcome == "already_resolved" and ask["workbench_ask_id"]:
+        sync.forbid_resend_against(connection, ask["workbench_ask_id"], ACTIONS[action])
     if outcome == "resolved" and ask["workbench_ask_id"]:
         sync.queue_ask_resolved(connection, ask["workbench_ask_id"], ask["workbench_ask_version"] or 1,
                                 ask["status"], telegram_user_id, approver_name, ask_id)

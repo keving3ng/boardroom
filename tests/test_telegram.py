@@ -771,6 +771,25 @@ class AskThroughTelegramTest(TelegramServerCase):
             sync.sync_once(self.server.connection, client)
         self.assertEqual(workbench.resolutions, [])
 
+    def test_a_repeated_no_stops_the_resend_of_a_yes_given_on_another_ask_for_it(self) -> None:
+        workbench = FakeWorkbench()
+        self.addCleanup(workbench.close)
+        client = WorkbenchClient(workbench.url, TOKEN, timeout=5)
+        first, second = self.linked_ask("ASK-3"), self.ask(workbench_ask_id="ASK-3")
+        workbench.open_asks = self.workbench.open_asks
+        self.bot.run_once(0)
+        self.api.press(first["id"], "reject", KEVIN, message_id=self.posted_message(first["id"]))
+        self.api.press(second["id"], "approve", KEVIN, message_id=self.posted_message(second["id"]))
+        self.bot.run_once(0)
+        workbench.resolve_status = 409
+        with contextlib.redirect_stderr(io.StringIO()):
+            sync.sync_once(self.server.connection, client)
+            self.api.press(first["id"], "reject", KEVIN, message_id=self.posted_message(first["id"]))
+            self.bot.run_once(0)
+            workbench.resolve_status = None
+            sync.sync_once(self.server.connection, client)
+        self.assertEqual(workbench.resolutions, [])
+
     def test_bot_thread_posts_and_records_approval(self) -> None:
         self.bot.poll_timeout = 0
         ask = self.ask()
