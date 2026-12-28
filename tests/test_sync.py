@@ -353,7 +353,7 @@ class AskResolvedTest(SyncTestCase):
                 self.assertEqual(sync_status(self.connection)["outbox_pending"], 1)
 
     def test_an_outbox_created_before_failed_rows_existed_gains_the_column(self) -> None:
-        for column in ("failed_at", "first_refused_at", "resent_at", "contradicted_at"):
+        for column in ("failed_at", "first_refused_at", "resent_at", "contradicted_at", "sending_at"):
             self.connection.execute(f"ALTER TABLE workbench_outbox DROP COLUMN {column}")
         queue_ask_resolved(self.connection, "BR-6", 1, "approved", "111")
 
@@ -604,6 +604,110 @@ class ContradictedAnswerTest(SyncTestCase):
         flush_outbox(connection, MarkedFailedMeanwhile())
 
         self.assertEqual(sync_status(connection)["outbox_failed"], 0)
+
+
+class OverlappingProcessTest(SyncTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.directory = tempfile.TemporaryDirectory()
+        database = str(Path(self.directory.name) / "boardroom.db")
+        self.connection.close()
+        self.connection = open_store(database)
+        ensure_sync_schema(self.connection)
+        self.other = open_store(database)
+        ensure_sync_schema(self.other)
+        with self.connection:
+            queue_ask_resolved(self.connection, "BR-7", 2, "approved", "111")
+
+    def tearDown(self) -> None:
+        self.other.close()
+        super().tearDown()
+        self.directory.cleanup()
+
+    def posts(self) -> int:
+        return sum(1 for method, _, _ in self.workbench.requests if method == "POST")
+
+    def flush(self, connection: Any, source: Any) -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            flush_outbox(connection, source)
+
+    def client_that_first_runs(self, meanwhile: Any) -> Any:
+        client = self.client
+
+        class Interrupted:
+            def open_asks(self) -> list[dict[str, Any]]:
+                meanwhile()
+                return client.open_asks()
+
+            def resolve_ask(self, ask_id: str, *args: Any) -> None:
+                if ask_id == "OTHER":
+                    meanwhile()
+                client.resolve_ask(ask_id, *args)
+
+        return Interrupted()
+
+    def test_an_answer_another_process_is_sending_is_not_posted_again(self) -> None:
+        client, posted_by_other = self.client, []
+        other, flush = self.other, self.flush
+
+        class Overlapped:
+            def resolve_ask(self, *args: Any) -> None:
+                flush(other, client)
+                posted_by_other.extend(client_posts())
+                client.resolve_ask(*args)
+
+        def client_posts() -> list[str]:
+            return [path for method, path, _ in self.workbench.requests if method == "POST"]
+
+        self.flush(self.connection, Overlapped())
+
+        self.assertEqual(posted_by_other, [])
+        self.assertEqual(self.posts(), 1)
+
+    def test_a_queue_read_before_another_process_sent_is_not_posted_again(self) -> None:
+        for status in (None, 403, 404):
+            with self.subTest(status=status):
+                self.connection.execute("DELETE FROM workbench_outbox")
+                with self.connection:
+                    queue_ask_resolved(self.connection, "OTHER", 1, "approved", "111")
+                    queue_ask_resolved(self.connection, "BR-7", 2, "approved", "111")
+                self.workbench.requests.clear()
+                self.workbench.resolve_status = status
+
+                def other_process_runs() -> None:
+                    with self.other:
+                        self.other.execute("UPDATE workbench_outbox SET sent_at = 'x' WHERE id = "
+                                           "(SELECT MIN(id) FROM workbench_outbox)")
+                    self.flush(self.other, self.client)
+
+                self.flush(self.connection, self.client_that_first_runs(other_process_runs))
+
+                self.assertEqual(sum("BR-7" in path for _, path, _ in self.workbench.requests), 1)
+
+    def test_a_claim_left_by_a_stopped_process_is_sent_later(self) -> None:
+        for claimed_at, posted in ((sync.utc_now(), 0), ("2026-01-01T00:00:00Z", 1)):
+            with self.subTest(claimed_at=claimed_at):
+                with self.connection:
+                    self.connection.execute("UPDATE workbench_outbox SET sending_at = ?", (claimed_at,))
+
+                self.flush(self.connection, self.client)
+
+                self.assertEqual(self.posts(), posted)
+
+    def test_a_late_refusal_does_not_mark_a_sent_answer_failed(self) -> None:
+        self.workbench.resolve_status = 409
+        self.flush(self.connection, self.client)
+        self.workbench.resolve_status = None
+
+        def other_process_resends() -> None:
+            self.flush(self.other, self.client)
+            self.workbench.open_asks = []
+
+        self.workbench.open_asks = [{"id": "BR-7", "body": {"version": 2}}]
+        self.flush(self.connection, self.client_that_first_runs(other_process_resends))
+
+        self.assertEqual(sync_status(self.connection)["outbox_failed"], 0)
+        self.assertEqual(self.posts(), 2)
 
 
 class ScheduledSyncTest(unittest.TestCase):

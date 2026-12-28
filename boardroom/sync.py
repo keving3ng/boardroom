@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Protocol
 
 from boardroom.workbench import RESOURCES, WorkbenchError
@@ -31,7 +31,8 @@ CONTRADICTED_ERROR = "not sent: the approver answered the other way"
 CLIENT_ERROR_STATUSES = range(400, 500)
 RETRYABLE_CLIENT_STATUSES = (401, 408, 429)
 RESENDABLE_STATUSES = (404, 409)
-OUTBOX_ADDED_COLUMNS = ("failed_at", "first_refused_at", "resent_at", "contradicted_at")
+SEND_LEASE = timedelta(minutes=5)
+OUTBOX_ADDED_COLUMNS = ("failed_at", "first_refused_at", "resent_at", "contradicted_at", "sending_at")
 
 SYNC_SCHEMA = """
 CREATE TABLE IF NOT EXISTS workbench_records (
@@ -67,7 +68,8 @@ CREATE TABLE IF NOT EXISTS workbench_outbox (
     failed_at TEXT,
     first_refused_at TEXT,
     resent_at TEXT,
-    contradicted_at TEXT
+    contradicted_at TEXT,
+    sending_at TEXT
 );
 """
 
@@ -91,8 +93,12 @@ class QueuedResolution:
     resent_at: str | None
 
 
+def utc_text(moment: datetime) -> str:
+    return moment.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
 def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return utc_text(datetime.now(timezone.utc))
 
 
 def ensure_sync_schema(connection: sqlite3.Connection) -> None:
@@ -311,18 +317,21 @@ def post_resolution(source: Source, item: QueuedResolution) -> None:
 
 def mark_sent(connection: sqlite3.Connection, item: QueuedResolution) -> None:
     connection.execute(
-        "UPDATE workbench_outbox SET attempts = attempts + 1, sent_at = ?, failed_at = NULL, last_error = NULL WHERE id = ?",
+        "UPDATE workbench_outbox SET attempts = attempts + 1, sent_at = ?, failed_at = NULL, last_error = NULL, sending_at = NULL "
+        "WHERE id = ?",
         (utc_now(), item.row_id),
     )
 
 
 def mark_refused(connection: sqlite3.Connection, item: QueuedResolution) -> None:
-    connection.execute("UPDATE workbench_outbox SET failed_at = ? WHERE id = ?", (utc_now(), item.row_id))
+    connection.execute(
+        "UPDATE workbench_outbox SET failed_at = ? WHERE id = ? AND sent_at IS NULL", (utc_now(), item.row_id)
+    )
 
 
 def record_failed_post(connection: sqlite3.Connection, item: QueuedResolution, error: WorkbenchError) -> None:
     connection.execute(
-        "UPDATE workbench_outbox SET attempts = attempts + 1, last_error = ? WHERE id = ?",
+        "UPDATE workbench_outbox SET attempts = attempts + 1, last_error = ?, sending_at = NULL WHERE id = ?",
         (str(error), item.row_id),
     )
 
@@ -335,6 +344,8 @@ def send_first_time(
     connection: sqlite3.Connection, source: Source, item: QueuedResolution, guard: threading.Lock
 ) -> bool:
     with guard, connection:
+        if not claim_the_first_send(connection, item):
+            return False
         contradicted = answered_differently(connection, item)
         if contradicted:
             hold_back(connection, item)
@@ -379,6 +390,16 @@ def hold_back(connection: sqlite3.Connection, item: QueuedResolution) -> None:
     )
 
 
+def claim_the_first_send(connection: sqlite3.Connection, item: QueuedResolution) -> bool:
+    now = datetime.now(timezone.utc)
+    cursor = connection.execute(
+        "UPDATE workbench_outbox SET sending_at = ? WHERE id = ? AND sent_at IS NULL AND failed_at IS NULL "
+        "AND first_refused_at IS NULL AND (sending_at IS NULL OR sending_at < ?)",
+        (utc_text(now), item.row_id, utc_text(now - SEND_LEASE)),
+    )
+    return cursor.rowcount == 1
+
+
 def is_still_open(source: Source, item: QueuedResolution) -> bool:
     return any(ask["id"] == item.ask_id and ask["body"]["version"] == item.version for ask in source.open_asks())
 
@@ -402,9 +423,10 @@ def resend_once(
             return False
         allowed = False
     with guard, connection:
-        allowed = allowed and not answered_differently(connection, item)
-        if allowed and not claim_the_one_resend(connection, item):
-            return False
+        if allowed:
+            if not claim_the_one_resend(connection, item):
+                return False
+            allowed = not answered_differently(connection, item)
         if not allowed:
             mark_refused(connection, item)
     if not allowed:
