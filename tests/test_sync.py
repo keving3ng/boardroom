@@ -1,5 +1,6 @@
 import base64
 import contextlib
+import http.client
 import io
 import json
 import tempfile
@@ -12,6 +13,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from boardroom import sync, tokens
 from boardroom.server import build_server
@@ -678,6 +680,11 @@ class ConfigurationTest(unittest.TestCase):
     def test_interval_must_be_positive(self) -> None:
         with self.assertRaises(ValueError):
             build_server(":memory:", 0, {"WORKBENCH_URL": "http://workbench.example", "BOARDROOM_SYNC_INTERVAL": "0"})
+
+    def test_a_cut_off_reply_is_a_workbench_error(self) -> None:
+        cut = http.client.IncompleteRead(b"{")
+        with mock.patch("urllib.request.urlopen", side_effect=cut), self.assertRaises(WorkbenchError):
+            WorkbenchClient("http://workbench.example").open_asks()
 
     def test_client_repr_hides_the_token(self) -> None:
         self.assertNotIn(TOKEN, repr(WorkbenchClient("http://workbench.example", TOKEN)))

@@ -110,10 +110,11 @@ def make_handler(
                     collectors.list_metric_values, name)}))
             elif path == "/asks":
                 status = urllib.parse.parse_qs(query).get("status", [None])[-1]
-                self.respond(OK, lambda: self.read(lambda: {"asks": locked(asks.list_asks, status)}))
+                self.respond(OK, lambda: self.read(
+                    lambda: {"asks": [asks.public_view(a) for a in locked(asks.list_asks, status)]}))
             elif ask:
                 ask_id = int(ask.group(1))
-                self.respond(OK, lambda: self.read(lambda: locked(asks.get_ask, ask_id)))
+                self.respond(OK, lambda: self.read(lambda: asks.public_view(locked(asks.get_ask, ask_id))))
             elif path == "/process/baselines":
                 self.respond(OK, lambda: self.read(lambda: locked(process_review.baselines, charts.SERIES)))
             elif path == "/model-settings":

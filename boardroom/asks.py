@@ -137,6 +137,11 @@ def get_ask(connection: sqlite3.Connection, ask_id: int) -> dict[str, Any]:
     return ask
 
 
+def public_view(ask: dict[str, Any]) -> dict[str, Any]:
+    """An ask as the API returns it: Workbench's text stays with Workbench's readers and the approver."""
+    return {name: value for name, value in ask.items() if name != "workbench_shown"}
+
+
 def list_asks(connection: sqlite3.Connection, status: str | None = None) -> list[dict[str, Any]]:
     if status is not None and status not in STATUSES:
         raise InvalidInput(f"status must be one of {', '.join(STATUSES)}")
@@ -230,6 +235,7 @@ def press(
         outcome = "not_approver"
     elif before["status"] == OPEN and not showed_the_question(before, message):
         outcome = "not_shown"
+        sync.forbid_resend_against(connection, before["workbench_ask_id"], ACTIONS[action])
     else:
         cursor = connection.execute(
             "UPDATE asks SET status = ?, resolved_at = ?, resolved_by = ?, resolved_telegram_id = ? "

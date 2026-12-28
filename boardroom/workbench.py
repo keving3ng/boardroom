@@ -4,6 +4,7 @@ Boardroom pulls from Workbench; Workbench never writes into Boardroom. The only 
 Boardroom sends back is an ask resolution. See docs/workbench-sync.md for the contract.
 """
 
+import http.client
 import json
 import urllib.error
 import urllib.parse
@@ -89,7 +90,7 @@ class WorkbenchClient:
                 raw = response.read()
         except urllib.error.HTTPError as error:
             raise WorkbenchError(f"{method} {path.split('?')[0]}: HTTP {error.code}", error.code) from None
-        except (urllib.error.URLError, OSError) as error:
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
             reason = getattr(error, "reason", error)
             raise WorkbenchError(f"{method} {path.split('?')[0]}: {type(reason).__name__}") from None
         if not raw:

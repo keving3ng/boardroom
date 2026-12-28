@@ -164,6 +164,15 @@ def forbid_resend(connection: sqlite3.Connection, boardroom_ask_id: int) -> None
     )
 
 
+def forbid_resend_against(connection: sqlite3.Connection, workbench_ask_id: str, outcome: str) -> None:
+    """The approver answered the other way, so an unsent answer to the same Workbench ask is not sent again."""
+    connection.execute(
+        "UPDATE workbench_outbox SET contradicted_at = ? WHERE kind = ? AND sent_at IS NULL "
+        "AND json_extract(payload, '$.ask_id') = ? AND json_extract(payload, '$.outcome') != ?",
+        (utc_now(), ASK_RESOLVED, workbench_ask_id, outcome),
+    )
+
+
 def refused_resolution(connection: sqlite3.Connection, boardroom_ask_id: int) -> dict[str, str] | None:
     row = connection.execute(
         "SELECT last_error, failed_at, first_refused_at FROM workbench_outbox WHERE kind = ? AND sent_at IS NULL "

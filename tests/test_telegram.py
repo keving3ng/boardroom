@@ -701,6 +701,8 @@ class AskThroughTelegramTest(TelegramServerCase):
         self.bot.run_once(0)
         self.assertEqual(self.get(f"/asks/{ask['id']}")[1]["status"], "approved")
         self.assertTrue(self.api.called("editMessageText")[-1]["text"].startswith(sent))
+        for record in (self.get(f"/asks/{ask['id']}")[1], self.get("/asks")[1]["asks"][0]):
+            self.assertNotIn("Spend $40", json.dumps(record))
 
     def test_a_linked_ask_is_held_until_its_question_can_be_shown_whole(self) -> None:
         question = {"what": "Ship?", "why": "Ready.", "default_action": "Wait.", "version": 1}
@@ -749,6 +751,25 @@ class AskThroughTelegramTest(TelegramServerCase):
         self.assertEqual(record["status"], "open")
         self.assertEqual({press["outcome"] for press in record["presses"]}, {"not_shown"})
         self.assertEqual(self.server.connection.execute("SELECT COUNT(*) FROM workbench_outbox").fetchone()[0], 0)
+
+    def test_a_no_on_a_message_without_the_question_still_stops_the_resend_of_a_yes(self) -> None:
+        workbench = FakeWorkbench()
+        self.addCleanup(workbench.close)
+        client = WorkbenchClient(workbench.url, TOKEN, timeout=5)
+        first = self.linked_ask("ASK-4")
+        workbench.open_asks = self.workbench.open_asks
+        workbench.resolve_status = 409
+        self.bot.run_once(0)
+        self.api.press(first["id"], "approve", KEVIN, message_id=self.posted_message(first["id"]))
+        self.bot.run_once(0)
+        second = self.ask(workbench_ask_id="ASK-4")
+        with contextlib.redirect_stderr(io.StringIO()):
+            sync.sync_once(self.server.connection, client)
+            self.api.press(second["id"], "reject", KEVIN, message_id=1)
+            self.bot.run_once(0)
+            workbench.resolve_status = None
+            sync.sync_once(self.server.connection, client)
+        self.assertEqual(workbench.resolutions, [])
 
     def test_bot_thread_posts_and_records_approval(self) -> None:
         self.bot.poll_timeout = 0
