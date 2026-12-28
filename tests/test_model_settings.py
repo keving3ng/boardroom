@@ -1,4 +1,5 @@
 import hashlib
+import http.client
 import json
 import re
 import tempfile
@@ -95,13 +96,60 @@ class ModelsPageTest(ServerCase):
 
     def test_the_page_and_its_assets_load_without_a_token_under_the_okr_policy(self) -> None:
         okr_policy = self.fetch("/okr")[1]["Content-Security-Policy"]
-        for path, kind in (("/models", "text/html"), ("/models/app.js", "text/javascript"), ("/models/app.css", "text/css")):
+        for path, kind in (("/models", "text/html"), ("/models/app.js", "text/javascript"), ("/models/stats.js", "text/javascript"), ("/models/app.css", "text/css")):
             with self.subTest(path=path):
                 _, headers, _ = self.fetch(path)
                 self.assertTrue(headers["Content-Type"].startswith(kind))
                 self.assertEqual(headers["Content-Security-Policy"], okr_policy)
                 self.assertEqual(headers["Referrer-Policy"], "no-referrer")
                 self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+
+    def policy(self, path: str, hosts: list[str]) -> str:
+        connection = http.client.HTTPConnection("127.0.0.1", self.port)
+        self.addCleanup(connection.close)
+        connection.putrequest("GET", path, skip_host=True)
+        for host in hosts:
+            connection.putheader("Host", host)
+        connection.endheaders()
+        return connection.getresponse().headers["Content-Security-Policy"]
+
+    def test_only_the_models_page_may_connect_to_its_bullpen_sibling(self) -> None:
+        plain = self.policy("/okr", ["boardroom.example.test"])
+        cases = [
+            ("boardroom.example.test", "bullpen.example.test"),
+            ("BOARDROOM.Example.test:8443", "bullpen.example.test:8443"),
+        ]
+        for host, sibling in cases:
+            with self.subTest(host=host):
+                expected = plain.replace("connect-src 'self'", f"connect-src 'self' {sibling}")
+                self.assertNotEqual(expected, plain)
+                self.assertEqual(self.policy("/models", [host]), expected)
+        for path in ("/okr", "/models/app.js", "/models/stats.js", "/models/app.css"):
+            with self.subTest(path=path):
+                self.assertEqual(self.policy(path, ["boardroom.example.test"]), plain)
+
+    def test_a_host_that_is_not_a_plain_boardroom_name_adds_nothing_to_the_policy(self) -> None:
+        plain = self.policy("/okr", ["boardroom.example.test"])
+        cases = [
+            [],
+            ["boardroom.example.test", "boardroom.other.test"],
+            ["example.test"],
+            ["boardroom"],
+            ["boardroom."],
+            ["boardroom.*"],
+            ["boardroom..test"],
+            ["myboardroom.example.test"],
+            ["boardroom.example.test; script-src *"],
+            ["boardroom.example.test *"],
+            ["boardroom.example.test, *"],
+            ["boardroom.example.test/path"],
+            ["boardroom.example.test:*"],
+            ["boardroom.example.test:80@other.test"],
+            ["boardroom.example.test\r\n X-Injected: 1"],
+        ]
+        for hosts in cases:
+            with self.subTest(hosts=hosts):
+                self.assertEqual(self.policy("/models", hosts), plain)
 
     def test_models_with_a_slash_redirects_to_the_page(self) -> None:
         self.assertTrue(self.fetch("/models/")[0].endswith("/models"))

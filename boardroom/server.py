@@ -12,7 +12,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from boardroom import asks, charts, collectors, model_settings, process_review, store, sync, telegram, tokens, workbench
+from boardroom import asks, charts, collectors, model_settings, process_review, stats_origin, store, sync, telegram, tokens, workbench
 
 DATABASE_ENV = store.DATABASE_ENV
 PORT_ENV = "BOARDROOM_PORT"
@@ -36,6 +36,7 @@ PAGE_POLICY = (
     "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; "
     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
+MODELS_PAGE = "/models"
 DECIDE_IN_TELEGRAM = "asks cannot be decided here; answer in Telegram"
 DEFAULT_LIST_LIMIT = 100
 MAX_LIST_LIMIT = 1000
@@ -71,7 +72,7 @@ def make_handler(
             ask = ASK_PATH.match(path)
             page = charts.static_file(path)
             if page is not None:
-                self.send_page(*page)
+                self.send_page(*page, self.page_policy(path))
             elif path in ("/okr/", "/models/"):
                 self.send_redirect(path.rstrip("/"))
             elif path == "/okr/data":
@@ -213,12 +214,17 @@ def make_handler(
             self.end_headers()
             self.wfile.write(payload)
 
-        def send_page(self, payload: bytes, content_type: str) -> None:
+        def page_policy(self, path: str) -> str:
+            if path != MODELS_PAGE:
+                return PAGE_POLICY
+            return stats_origin.allow_stats_host(PAGE_POLICY, self.headers.get_all("Host", []))
+
+        def send_page(self, payload: bytes, content_type: str, policy: str) -> None:
             """The page shells hold no data; their scripts read it from the API."""
             self.send_response(OK)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(payload)))
-            self.send_header("Content-Security-Policy", PAGE_POLICY)
+            self.send_header("Content-Security-Policy", policy)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Cache-Control", "no-cache")

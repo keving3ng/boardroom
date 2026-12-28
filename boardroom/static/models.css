@@ -28,6 +28,27 @@ select:focus-visible, button:focus-visible, input:focus-visible { outline: 2px s
 .history li:last-child { border-bottom: 0; }
 .message { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); width: max-content; max-width: calc(100vw - 28px); margin: 0; padding: 10px 16px; border-radius: 8px; background: var(--text-primary); color: var(--plane); }
 .message:empty { display: none; }
+h2 small { margin-left: 8px; font-size: 13px; font-weight: 400; color: var(--text-secondary); }
+.stats { width: 100%; margin: 0; table-layout: fixed; border-collapse: collapse; }
+.stats th, .stats td { padding: 9px 14px 9px 0; vertical-align: middle; text-align: left; font-weight: 400; }
+.stats thead th { color: var(--text-secondary); font-size: 12px; padding-top: 12px; }
+.stats tbody th { font-weight: 600; }
+.stats tbody:last-child tr:last-child > * { border-bottom: 0; }
+.stats th:nth-child(n + 5), .stats td:nth-child(n + 5) { width: 14%; }
+.stats .group th { padding-top: 20px; font-size: 13px; color: var(--text-secondary); }
+.stats .group small { margin-left: 8px; font-size: 12px; font-weight: 400; }
+.stats .bar { display: inline-block; width: 60px; height: 8px; margin-right: 10px; vertical-align: middle; }
+.stats .bar span { display: block; height: 100%; background: var(--series-1); border-radius: 0 3px 3px 0; }
+.stats .small-sample .bar span { background: none; border: 1.5px solid var(--series-1); }
+.stats .figure { display: inline-block; vertical-align: middle; }
+.stats .number { font-weight: 600; font-variant-numeric: tabular-nums; }
+.stats .small-sample .number { font-weight: 400; }
+.stats .figure small { display: block; font-size: 12px; color: var(--text-secondary); }
+.stats .figure .few { font-weight: 600; color: var(--few); }
+.viz-root { --few: #8a4b00; }
+@media (prefers-color-scheme: dark) {
+  .viz-root { --few: #f0b060; }
+}
 @media (max-width: 700px) {
   .card { padding: 2px 14px 6px; }
   .set thead { display: none; }
@@ -48,4 +69,15 @@ select:focus-visible, button:focus-visible, input:focus-visible { outline: 2px s
   .show dd { text-align: right; }
   .history li { grid-template-columns: 1fr auto; }
   .history .when { grid-column: 1 / -1; }
+  .stats, .stats tbody { display: block; }
+  .stats thead { display: none; }
+  .stats tbody tr { display: grid; gap: 6px; padding: 12px 0; border-bottom: 1px solid var(--grid); }
+  .stats tbody:last-child tr:last-child { border-bottom: 0; }
+  .stats tbody tr > * { border: 0; padding: 0; }
+  .stats td:nth-child(n + 5) { width: auto; }
+  .stats tbody td { display: flex; align-items: center; }
+  .stats td::before { content: attr(data-label); flex: 0 0 92px; font-size: 12px; color: var(--text-secondary); }
+  .stats tbody .group { padding: 18px 0 8px; }
+  .stats .group th { padding: 0; }
+  .stats .figure { display: flex; align-items: baseline; gap: 8px; }
 }

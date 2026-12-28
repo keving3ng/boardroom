@@ -7,6 +7,7 @@
 <link rel="stylesheet" href="/okr/app.css">
 <link rel="stylesheet" href="/models/app.css">
 <script src="/models/app.js" defer></script>
+<script src="/models/stats.js" defer></script>
 </head>
 <body class="viz-root">
 <header class="top">
@@ -34,6 +35,8 @@
     <div><dt>Gauntlet</dt><dd>Not deployed</dd></div>
     <div><dt>DeepSeek and Sol, OpenRouter</dt><dd>Trial only</dd></div>
   </dl>
+  <h2>Typical ticket <small id="stats-period"></small></h2>
+  <div id="stats"><p class="quiet">Loading…</p></div>
   <div id="history"></div>
 </main>
 <p id="message" class="message" role="status"></p>

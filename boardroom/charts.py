@@ -16,6 +16,7 @@ STATIC_FILES = {
     "/okr/app.css": ("okr.css", "text/css; charset=utf-8"),
     "/models": ("models.html", "text/html; charset=utf-8"),
     "/models/app.js": ("models.js", "text/javascript; charset=utf-8"),
+    "/models/stats.js": ("stats.js", "text/javascript; charset=utf-8"),
     "/models/app.css": ("models.css", "text/css; charset=utf-8"),
 }
 LOWER = "lower"
