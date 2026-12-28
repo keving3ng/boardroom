@@ -14,6 +14,7 @@ from typing import Any
 
 URL_ENV = "WORKBENCH_URL"
 TOKEN_FILE_ENV = "WORKBENCH_TOKEN_FILE"
+TOKEN_ENV = "WORKBENCH_SYNC_TOKEN"
 DEFAULT_TIMEOUT = 30.0
 SYNC_PATH = "/api/boardroom/sync"
 OPEN_ASKS_PATH = "/api/boardroom/asks"
@@ -105,8 +106,9 @@ def client_from_environment(environ: dict[str, str]) -> WorkbenchClient | None:
     base_url = environ.get(URL_ENV, "").strip()
     if not base_url:
         return None
-    token = None
     token_file = environ.get(TOKEN_FILE_ENV, "").strip()
     if token_file:
-        token = Path(token_file).read_text(encoding="utf-8").strip() or None
-    return WorkbenchClient(base_url, token)
+        token = Path(token_file).read_text(encoding="utf-8")
+    else:
+        token = environ.get(TOKEN_ENV, "")
+    return WorkbenchClient(base_url, token.strip() or None)

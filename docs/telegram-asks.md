@@ -29,11 +29,12 @@ Boardroom has its own Telegram bot. It is separate from the Leon and Bullpen bot
 
 ## Configuration
 
-The bot is off unless `BOARDROOM_TELEGRAM_TOKEN_FILE` is set. The token is read from that file only and never logged.
+The bot is off unless it has a token: `BOARDROOM_TELEGRAM_TOKEN_FILE`, or else `TELEGRAM_BOT_TOKEN`. The token is never logged. With `TELEGRAM_BOT_TOKEN` but without both ids, the bot stays off and says so on stderr; with a token file, a missing id stops the server from starting.
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
-| `BOARDROOM_TELEGRAM_TOKEN_FILE` | File holding the Boardroom bot token (from the vault). | unset (bot off) |
+| `BOARDROOM_TELEGRAM_TOKEN_FILE` | File holding the Boardroom bot token (from the vault). | unset |
+| `TELEGRAM_BOT_TOKEN` | The token itself, used when no file is set. | unset |
 | `BOARDROOM_TELEGRAM_CHAT_ID` | The forum supergroup the topics live in (a negative number). Required with the token. | unset |
 | `BOARDROOM_TELEGRAM_APPROVER_ID` | Kevin's numeric Telegram user id: the only id that can approve. Required with the token. | unset |
 | `BOARDROOM_TELEGRAM_APPROVER_NAME` | Name recorded as `resolved_by`. | `kevin` |
@@ -44,5 +45,5 @@ The bot is off unless `BOARDROOM_TELEGRAM_TOKEN_FILE` is set. The token is read 
 
 1. In BotFather, `/newbot`, name it for Boardroom, and put the token in the vault.
 2. Add the bot to the forum group as an admin with the **Manage topics** right (it creates its own topics), and turn on topics in the group if they are off.
-3. Mount the token as a file and set `BOARDROOM_TELEGRAM_TOKEN_FILE`, `BOARDROOM_TELEGRAM_CHAT_ID` and `BOARDROOM_TELEGRAM_APPROVER_ID` in the container.
+3. Supply the token (`TELEGRAM_BOT_TOKEN`, or a mounted file named by `BOARDROOM_TELEGRAM_TOKEN_FILE`) and set `BOARDROOM_TELEGRAM_CHAT_ID` and `BOARDROOM_TELEGRAM_APPROVER_ID` in the container.
 4. Do not set a webhook on this bot: Boardroom uses `getUpdates`, which Telegram refuses while a webhook is set.

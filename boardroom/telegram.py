@@ -33,6 +33,7 @@ from boardroom.store import MAX_INTEGER, InvalidInput
 from boardroom.workbench import WorkbenchError
 
 TOKEN_FILE_ENV = "BOARDROOM_TELEGRAM_TOKEN_FILE"
+TOKEN_ENV = "TELEGRAM_BOT_TOKEN"
 CHAT_ID_ENV = "BOARDROOM_TELEGRAM_CHAT_ID"
 APPROVER_ID_ENV = "BOARDROOM_TELEGRAM_APPROVER_ID"
 APPROVER_NAME_ENV = "BOARDROOM_TELEGRAM_APPROVER_NAME"
@@ -615,15 +616,21 @@ def bot_from_environment(
     source: AskSource | None = None,
 ) -> Bot | None:
     token_file = environ.get(TOKEN_FILE_ENV)
-    if not token_file:
-        return None
-    token = Path(token_file).read_text(encoding="utf-8").strip()
-    if not token:
-        raise ValueError(f"{TOKEN_FILE_ENV} points at an empty file")
+    if token_file:
+        token = Path(token_file).read_text(encoding="utf-8").strip()
+        if not token:
+            raise ValueError(f"{TOKEN_FILE_ENV} points at an empty file")
+    else:
+        token = environ.get(TOKEN_ENV, "").strip()
+        if not token:
+            return None
     chat_id = environ.get(CHAT_ID_ENV, "").strip()
     approver_id = environ.get(APPROVER_ID_ENV, "").strip()
     if not chat_id or not approver_id:
-        raise ValueError(f"{TOKEN_FILE_ENV} needs {CHAT_ID_ENV} and {APPROVER_ID_ENV}")
+        if token_file:
+            raise ValueError(f"{TOKEN_FILE_ENV} needs {CHAT_ID_ENV} and {APPROVER_ID_ENV}")
+        print(f"telegram bot off: {TOKEN_ENV} needs {CHAT_ID_ENV} and {APPROVER_ID_ENV}", file=sys.stderr)
+        return None
     client = TelegramClient(token, environ.get(API_URL_ENV, DEFAULT_API_URL))
     return Bot(
         connection,

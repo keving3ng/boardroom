@@ -8,6 +8,7 @@ Boardroom pulls from Workbench on a schedule. Workbench never writes into Boardr
 | --- | --- | --- |
 | `WORKBENCH_URL` | Base URL of the Workbench API. Sync is off when unset. | unset |
 | `WORKBENCH_TOKEN_FILE` | File holding the bearer token (from the vault). Never logged. | unset |
+| `WORKBENCH_SYNC_TOKEN` | The token itself, used when no file is set. Never logged. | unset |
 | `BOARDROOM_SYNC_INTERVAL` | Seconds between sync runs, at a fixed rate. | `300` |
 
 ## Workbench's contract
