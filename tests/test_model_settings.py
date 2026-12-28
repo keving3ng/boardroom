@@ -1,11 +1,14 @@
 import hashlib
 import json
+import re
 import tempfile
 import unittest
+import urllib.request
+from email.message import Message
 from pathlib import Path
 from unittest import mock
 
-from boardroom import store, tokens
+from boardroom import model_settings, store, tokens
 from tests.test_server import ServerCase
 
 
@@ -48,6 +51,28 @@ class ModelSettingsTest(ServerCase):
         self.assertEqual([(row["role"], row["changed_by"]) for row in undone["history"]],
                          [("undo", "kevin"), ("leon", "kevin")])
 
+    def test_history_names_the_old_and_new_model_for_changes_and_undos(self) -> None:
+        self.change({"role": "leon", "model": "sonnet", "base_revision": 0}, self.owner)
+        self.change({"role": "triage", "model": "opus", "base_revision": 1}, self.owner)
+        self.change({"base_revision": 2}, self.owner, "/model-settings/undo")
+        settings = self.request("/model-settings", token=None)[1]
+        self.assertEqual([row["changes"] for row in settings["history"]], [
+            [{"role": "triage", "from": "opus", "to": "haiku"}],
+            [{"role": "triage", "from": "haiku", "to": "opus"}],
+            [{"role": "leon", "from": "opus", "to": "sonnet"}],
+        ])
+        self.assertEqual({role: last["revision"] for role, last in settings["last_changes"].items()},
+                         {"leon": 1, "triage": 3})
+
+    def test_a_role_keeps_its_last_change_after_it_leaves_the_history(self) -> None:
+        self.change({"role": "leon", "model": "sonnet", "base_revision": 0}, self.owner)
+        for revision in range(1, model_settings.HISTORY_LIMIT + 1):
+            model = "opus" if revision % 2 else "haiku"
+            self.change({"role": "triage", "model": model, "base_revision": revision}, self.owner)
+        settings = self.get("/model-settings")[1]
+        self.assertEqual(len(settings["history"]), model_settings.HISTORY_LIMIT)
+        self.assertEqual(settings["last_changes"]["leon"]["revision"], 1)
+
     def test_refused_changes_alter_nothing(self) -> None:
         cases = [
             ({"role": "nobody", "model": "opus", "base_revision": 0}, 400),
@@ -61,6 +86,33 @@ class ModelSettingsTest(ServerCase):
                 self.assertEqual(self.change(body, self.owner)[0], expected)
         self.assertEqual(self.change({"base_revision": 0}, self.owner, "/model-settings/undo")[0], 409)
         self.assertEqual(self.get("/model-settings")[1]["revision"], 0)
+
+
+class ModelsPageTest(ServerCase):
+    def fetch(self, path: str) -> tuple[str, Message, str]:
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}{path}") as response:
+            return response.geturl(), response.headers, response.read().decode("utf-8")
+
+    def test_the_page_and_its_assets_load_without_a_token_under_the_okr_policy(self) -> None:
+        okr_policy = self.fetch("/okr")[1]["Content-Security-Policy"]
+        for path, kind in (("/models", "text/html"), ("/models/app.js", "text/javascript"), ("/models/app.css", "text/css")):
+            with self.subTest(path=path):
+                _, headers, _ = self.fetch(path)
+                self.assertTrue(headers["Content-Type"].startswith(kind))
+                self.assertEqual(headers["Content-Security-Policy"], okr_policy)
+                self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+                self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+
+    def test_models_with_a_slash_redirects_to_the_page(self) -> None:
+        self.assertTrue(self.fetch("/models/")[0].endswith("/models"))
+
+    def test_the_page_names_every_role_and_model(self) -> None:
+        script = self.fetch("/models/app.js")[2]
+        for role, (_, models) in model_settings.ROLES.items():
+            with self.subTest(role=role):
+                self.assertIn(f'role: "{role}"', script)
+                for model in models:
+                    self.assertRegex(script, rf'(?m)^  "?{re.escape(model)}"?: "')
 
 
 if __name__ == "__main__":

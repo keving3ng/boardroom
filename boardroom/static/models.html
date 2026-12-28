@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Models · Boardroom</title>
+<link rel="stylesheet" href="/okr/app.css">
+<link rel="stylesheet" href="/models/app.css">
+<script src="/models/app.js" defer></script>
+</head>
+<body class="viz-root">
+<header class="top">
+  <h1>Models</h1>
+  <div class="access">
+    <span id="view-only" class="badge" hidden>View only</span>
+    <button type="button" id="enter-key" aria-expanded="false" aria-controls="unlock" hidden>Enter key</button>
+    <button type="button" class="link" id="forget-key" hidden>Forget key</button>
+  </div>
+</header>
+<form id="unlock" class="login" hidden>
+  <label for="key">Owner key</label>
+  <div class="row">
+    <input id="key" type="password" autocomplete="off" spellcheck="false" required>
+    <button type="submit">Unlock</button>
+  </div>
+  <p class="error" id="key-error" role="alert"></p>
+</form>
+<main>
+  <div id="settings"></div>
+  <h2>Set elsewhere</h2>
+  <dl class="show">
+    <div><dt>Mac threads</dt><dd>App setting</dd></div>
+    <div><dt>botkit bots</dt><dd>Haiku</dd></div>
+    <div><dt>Gauntlet</dt><dd>Not deployed</dd></div>
+    <div><dt>DeepSeek and Sol, OpenRouter</dt><dd>Trial only</dd></div>
+  </dl>
+  <div id="history"></div>
+</main>
+<p id="message" class="message" role="status"></p>
+</body>
+</html>

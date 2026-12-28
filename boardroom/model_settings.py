@@ -47,10 +47,11 @@ def ensure_model_schema(connection: sqlite3.Connection) -> None:
 
 
 def _models_at(connection: sqlite3.Connection, revision: int) -> dict[str, str]:
-    stored: dict[str, str] = {}
     row = connection.execute("SELECT models FROM model_setting_revisions WHERE id = ?", (revision,)).fetchone()
-    if row is not None:
-        stored = json.loads(row["models"])
+    return _with_defaults({} if row is None else json.loads(row["models"]))
+
+
+def _with_defaults(stored: dict[str, str]) -> dict[str, str]:
     return {
         role: stored[role] if stored.get(role) in allowed else default
         for role, (default, allowed) in ROLES.items()
@@ -62,17 +63,46 @@ def _latest_revision(connection: sqlite3.Connection) -> int:
     return row["latest"] or 0
 
 
+def _changes(before: dict[str, str], after: dict[str, str]) -> list[dict[str, str]]:
+    return [{"role": role, "from": before[role], "to": after[role]} for role in ROLES if before[role] != after[role]]
+
+
+def _full_history(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = connection.execute(
+        "SELECT id AS revision, models, role, changed_by, changed_at FROM model_setting_revisions ORDER BY id"
+    ).fetchall()
+    history = []
+    before = _with_defaults({})
+    for row in rows:
+        after = _with_defaults(json.loads(row["models"]))
+        history.append({
+            "revision": row["revision"],
+            "role": row["role"],
+            "changed_by": row["changed_by"],
+            "changed_at": row["changed_at"],
+            "changes": _changes(before, after),
+        })
+        before = after
+    return history
+
+
+def _last_changes(history: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {
+        change["role"]: {"revision": entry["revision"], "changed_at": entry["changed_at"]}
+        for entry in history
+        for change in entry["changes"]
+    }
+
+
 def current_settings(connection: sqlite3.Connection) -> dict[str, Any]:
     revision = _latest_revision(connection)
-    history = connection.execute(
-        "SELECT id AS revision, role, changed_by, changed_at FROM model_setting_revisions ORDER BY id DESC LIMIT ?",
-        (HISTORY_LIMIT,),
-    ).fetchall()
+    history = _full_history(connection)
     return {
         "revision": revision,
         "models": _models_at(connection, revision),
         "choices": {role: list(allowed) for role, (_, allowed) in ROLES.items()},
-        "history": [dict(row) for row in history],
+        "history": history[::-1][:HISTORY_LIMIT],
+        "last_changes": _last_changes(history),
     }
 
 

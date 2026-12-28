@@ -72,8 +72,8 @@ def make_handler(
             page = charts.static_file(path)
             if page is not None:
                 self.send_page(*page)
-            elif path == "/okr/":
-                self.send_redirect("/okr")
+            elif path in ("/okr/", "/models/"):
+                self.send_redirect(path.rstrip("/"))
             elif path == "/okr/data":
                 self.respond(OK, lambda: self.read(lambda: locked(charts.okr_charts)))
             elif path == "/healthz":
@@ -214,7 +214,7 @@ def make_handler(
             self.wfile.write(payload)
 
         def send_page(self, payload: bytes, content_type: str) -> None:
-            """The page shell holds no data; it asks for a token and reads /okr/data with it."""
+            """The page shells hold no data; their scripts read it from the API."""
             self.send_response(OK)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(payload)))
