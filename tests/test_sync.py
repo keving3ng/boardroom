@@ -469,6 +469,33 @@ class ResendTest(SyncTestCase):
         self.connection.execute("UPDATE workbench_outbox SET resent_at = '2026-12-28T00:00:00Z'")
         self.assert_stands()
 
+    def test_overlapping_syncs_resend_only_once(self) -> None:
+        self.refuse_first_send()
+        both_read_the_list = threading.Barrier(2, timeout=5)
+        lock = threading.Lock()
+        client = self.client
+
+        class SlowList:
+            def open_asks(self) -> list[dict[str, Any]]:
+                listed = client.open_asks()
+                both_read_the_list.wait()
+                return listed
+
+            def resolve_ask(self, ask_id: str, version: int, outcome: str, approver: str | None) -> None:
+                client.resolve_ask(ask_id, version, outcome, approver)
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            workers = [
+                threading.Thread(target=flush_outbox, args=(self.connection, SlowList(), lock)) for _ in range(2)
+            ]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join()
+
+        self.assertEqual(self.posts(), 2)
+        self.assertIsNone(self.delivery_state())
+
     def test_refusals_a_resend_cannot_fix_are_never_resent(self) -> None:
         for status in (400, 403):
             with self.subTest(status=status):
