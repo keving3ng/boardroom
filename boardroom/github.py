@@ -11,6 +11,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -21,12 +22,17 @@ DEFAULT_API_URL = "https://api.github.com"
 DEFAULT_TIMEOUT = 30.0
 PER_PAGE = 100
 MAX_PAGES = 50
+SEARCH_LIMIT = 1000  # GitHub lists no more runs than this per search, though total_count can say there are more
 NEXT_LINK = re.compile(r'<([^>]+)>;\s*rel="next"')
 REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 class GitHubError(Exception):
     """A GitHub request failed. The message never contains the token."""
+
+
+class SearchLimitError(GitHubError):
+    """The search matches more items than GitHub will list for it."""
 
 
 class GitHubClient:
@@ -55,21 +61,59 @@ class GitHubClient:
         except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as error:
             raise GitHubError(f"GitHub {urllib.parse.urlsplit(url).path} failed: {type(error).__name__}") from None
 
-    def _pages(self, path: str, key: str | None, params: dict[str, Any]) -> list[dict[str, Any]]:
+    def _pages(self, path: str, key: str | None, params: dict[str, Any], limit: int | None = None) -> list[dict[str, Any]]:
+        """Every item of the list, or an error: a list cut short is never returned as if it were whole.
+
+        total_count is read from the first page, because GitHub answers 0 on a page past its search limit.
+        """
         url: str | None = f"{self.api_url}/{path}?{urllib.parse.urlencode({**params, 'per_page': PER_PAGE})}"
         items: list[dict[str, Any]] = []
+        total: int | None = None
         for _ in range(MAX_PAGES):
-            if url is None:
-                break
             body, url = self._get(url)
-            page = body.get(key, []) if key else body
+            page = body.get(key) if key and isinstance(body, dict) else body
             if not isinstance(page, list):
                 raise GitHubError(f"GitHub {path} returned an unexpected body")
+            if key and total is None:
+                total = body.get("total_count")
+                if not isinstance(total, int):
+                    raise GitHubError(f"GitHub {path} returned no total_count")
+                if limit is not None and total > limit:
+                    raise SearchLimitError(f"GitHub {path} matches {total} items but lists only {limit}")
             items.extend(page)
-        return items
+            if url is None:
+                break
+        else:
+            raise GitHubError(f"GitHub {path} has more than {MAX_PAGES} pages")
+        if total is None:
+            return items
+        # An item added while paging pushes earlier ones onto the next page, where they are listed again.
+        unique = list({item["id"]: item for item in items}.values())
+        if len(unique) < total:
+            raise GitHubError(f"GitHub {path} listed {len(unique)} of {total} items")
+        return unique
 
     def runs(self, repo: str, since_day: str) -> list[dict[str, Any]]:
-        return self._pages(f"repos/{repo}/actions/runs", "workflow_runs", {"created": f">={since_day}"})
+        """Every run created since the day. A range with more runs than one search lists is halved until each part fits."""
+        path = f"repos/{repo}/actions/runs"
+
+        def search(created: str) -> list[dict[str, Any]]:
+            return self._pages(path, "workflow_runs", {"created": created}, SEARCH_LIMIT)
+
+        def between(first: datetime, last: datetime) -> list[dict[str, Any]]:
+            try:
+                return search(f"{first:%Y-%m-%dT%H:%M:%SZ}..{last:%Y-%m-%dT%H:%M:%SZ}")
+            except SearchLimitError:
+                if first >= last:
+                    raise
+            middle = first + timedelta(seconds=int((last - first).total_seconds()) // 2)
+            return between(middle + timedelta(seconds=1), last) + between(first, middle)
+
+        try:
+            return search(f">={since_day}")
+        except SearchLimitError:
+            since = datetime.strptime(since_day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            return between(since, max(since, datetime.now(timezone.utc).replace(microsecond=0)))
 
     def jobs(self, repo: str, run_id: Any) -> list[dict[str, Any]]:
         return self._pages(f"repos/{repo}/actions/runs/{run_id}/jobs", "jobs", {"filter": "all"})

@@ -32,6 +32,10 @@ A null day removes the collector's earlier OKR value only when the run can show 
 
 Every other series keeps the value. The inputs are stored as `sources` in the value's `detail`, so a value collected before this was added is kept unless a later run collects it again first.
 
+### Whole lists only
+
+GitHub lists at most 1,000 runs per search, however many match. When the 7 days hold more, `boardroom/github.py` halves the time range until each part fits, so every run is counted. A run or job list that is still shorter than its `total_count`, or longer than the page cap, fails the `github_actions` run: the error is on its heartbeat, no value is stored, and earlier values stay.
+
 ### CI time per PR
 
 GitHub is asked only for the last 7 days of runs, so this series is computed from stored runs instead (`ci_pr_runs`, `boardroom/ci_runs.py`). The store only gains history, so a day restated later never sees less than it did before, and each PR counts once, on the UTC day it first went green.
