@@ -10,6 +10,7 @@
   --series-1: #257de0;
   --good: #006c10;
   --critical: #dc3c3d;
+  --warning: #8a5a00;
   --wash: rgba(37, 125, 224, 0.08);
 }
 @media (prefers-color-scheme: dark) {
@@ -25,6 +26,7 @@
     --series-1: #338ced;
     --good: #53c556;
     --critical: #eb6263;
+    --warning: #e0a83a;
     --wash: rgba(51, 140, 237, 0.14);
   }
 }
@@ -63,6 +65,8 @@ button.link { border: 0; background: none; color: var(--text-secondary); text-de
 .status { font-weight: 600; white-space: nowrap; }
 .status.good { color: var(--good); }
 .status.bad { color: var(--critical); }
+.status.warn { color: var(--warning); }
+.stale .value { color: var(--text-secondary); }
 .plot { position: relative; margin-top: 8px; }
 .plot-slot { width: 100%; }
 .plot svg { display: block; overflow: visible; touch-action: pan-y; }

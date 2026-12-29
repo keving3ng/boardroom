@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,8 @@ STATIC_FILES = {
 }
 LOWER = "lower"
 HIGHER = "higher"
+FAILING = "failing"
+OVERDUE = "overdue"
 SERIES = {
     okr_rules.PICKUP_P50: ("Runner job pickup time, median", "s", LOWER),
     okr_rules.PICKUP_P90: ("Runner job pickup time, p90", "s", LOWER),
@@ -109,8 +112,30 @@ def _series_chart(connection: sqlite3.Connection, metric: str) -> dict[str, Any]
     }
 
 
-def okr_charts(connection: sqlite3.Connection) -> dict[str, Any]:
-    """OKRs first (in id order), then collector series that no OKR shows yet."""
+def _stale_metrics(connection: sqlite3.Connection, now: datetime | None) -> dict[str, dict[str, Any]]:
+    """Every metric whose collector is failing or overdue, with why and when the collector last worked.
+
+    last_error outlives the failed status: a retry sets the status to "running" and only a success clears the error.
+    """
+    metrics_of: dict[str, set[str]] = {}
+    owned = {metric for metrics in collectors.JOB_METRICS.values() for metric in metrics}
+    for row in connection.execute("SELECT DISTINCT metric, job FROM metric_values"):
+        if row["metric"] not in owned:
+            metrics_of.setdefault(row["job"], set()).add(row["metric"])
+    stale = {}
+    for job in collectors.collector_status(connection, now)["jobs"]:
+        failing = job["last_status"] == "failed" or job["last_error"] is not None
+        if failing or job["overdue"]:
+            reason = {"reason": FAILING if failing else OVERDUE, "last_success_at": job["last_success_at"]}
+            stale.update(dict.fromkeys([*job["metrics"], *metrics_of.get(job["job"], ())], reason))
+    return stale
+
+
+def okr_charts(connection: sqlite3.Connection, now: datetime | None = None) -> dict[str, Any]:
+    """OKRs first (in id order), then collector series that no OKR shows yet.
+
+    A chart's "stale" is None unless the collector that feeds it is failing or overdue.
+    """
     okrs = store.list_okrs(connection)
     linked = {okr["metric"] for okr in okrs if okr["metric"]}
     collected = set(collectors.list_metrics(connection))
@@ -118,4 +143,7 @@ def okr_charts(connection: sqlite3.Connection) -> dict[str, Any]:
     unlinked += sorted(collected - linked - set(SERIES))
     charts = [_okr_chart(connection, okr) for okr in okrs]
     charts += [_series_chart(connection, metric) for metric in unlinked]
+    stale = _stale_metrics(connection, now)
+    for chart in charts:
+        chart["stale"] = stale.get(chart["metric"])
     return {"charts": charts}

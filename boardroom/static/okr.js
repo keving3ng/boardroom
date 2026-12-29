@@ -88,6 +88,14 @@ function onTarget(chart, value) {
   return chart.better === "lower" ? value <= chart.target : value >= chart.target;
 }
 
+function staleText(chart, now) {
+  const worked = chart.stale.last_success_at
+    ? `last worked ${longDay(chart.stale.last_success_at.slice(0, 10))}` : "has never worked";
+  const why = chart.stale.reason === "failing" ? "failed on its last run" : "has missed its runs";
+  const value = now ? `Last value: ${longDay(now.day)}.` : "No value collected yet.";
+  return `${value} The job that fills this chart ${why} (${worked}).`;
+}
+
 function targetText(chart) {
   if (chart.target === null) return "No target set";
   const sign = chart.better === "lower" ? "≤" : "≥";
@@ -190,7 +198,7 @@ function buildPlot(chart, points, width) {
       el("div", {}, el("span", { class: "key" }), el("strong", {}, withUnit(point.value, chart.unit))),
       el("div", {}, longDay(point.day)),
     );
-    const status = onTarget(chart, point.value);
+    const status = chart.stale && current === values.length - 1 ? null : onTarget(chart, point.value);
     if (status !== null) tip.append(el("div", {}, status ? "✓ On target" : "✕ Off target"));
     const rows = detailRows(point.detail);
     if (rows.length) {
@@ -248,7 +256,7 @@ function buildTable(chart, points) {
 function buildCard(chart) {
   const points = visiblePoints(chart);
   const now = latest(chart.points);
-  const card = el("article", { class: "card", id: chart.key });
+  const card = el("article", { class: chart.stale ? "card stale" : "card", id: chart.key });
   if (chart.objective) card.append(el("p", { class: "objective" }, chart.objective));
   card.append(el("h3", {}, chart.title));
   const headline = el("div", { class: "headline" });
@@ -256,11 +264,14 @@ function buildCard(chart) {
   if (now && chart.unit) value.append(el("small", {}, chart.unit));
   headline.append(value, el("span", { class: "target" }, targetText(chart)));
   const status = now ? onTarget(chart, now.value) : null;
-  if (status !== null) {
+  if (chart.stale) {
+    headline.append(el("span", { class: "status warn" }, "⚠ Not up to date"));
+  } else if (status !== null) {
     headline.append(el("span", { class: `status ${status ? "good" : "bad"}` }, status ? "✓ On target" : "✕ Off target"));
   }
   card.append(headline);
-  if (now) card.append(el("p", { class: "sub" }, `Latest: ${longDay(now.day)}`));
+  if (chart.stale) card.append(el("p", { class: "sub" }, staleText(chart, now)));
+  else if (now) card.append(el("p", { class: "sub" }, `Latest: ${longDay(now.day)}`));
   const slot = el("div", { class: "plot-slot" });
   slot.chart = chart;
   slot.points = points;
@@ -294,7 +305,9 @@ function render() {
     button.setAttribute("aria-pressed", String(Number(button.dataset.days) === state.days));
   }
   if (state.generatedAt) {
-    document.getElementById("updated").textContent = `Daily values with history. Loaded ${state.generatedAt.toLocaleString()}.`;
+    const stale = state.charts.filter((chart) => chart.stale).length;
+    const warning = stale ? ` ${stale} of ${state.charts.length} charts not up to date.` : "";
+    document.getElementById("updated").textContent = `Daily values with history. Loaded ${state.generatedAt.toLocaleString()}.${warning}`;
   }
 }
 

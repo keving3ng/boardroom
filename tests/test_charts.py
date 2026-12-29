@@ -1,6 +1,11 @@
+import json
+import shutil
+import subprocess
+import threading
 import unittest
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from boardroom import charts, collectors, okr_rules, store
 from test_server import ServerCase
@@ -73,6 +78,100 @@ class OkrChartsTest(unittest.TestCase):
         entry = chart(charts.okr_charts(self.db), "metric-new_series")
         self.assertEqual(entry["title"], "new_series")
         self.assertEqual(entry["points"][0]["value"], 3.0)
+
+
+class StaleCollectorTest(unittest.TestCase):
+    """A chart whose collector is failing or overdue says so, in the data and on the page."""
+
+    def setUp(self):
+        self.db = open_db()
+        self.okr = store.create_okr(self.db, {"objective": "o", "key_result": "k", "target": 90, "unit": "%",
+                                              "target_date": "2027-03-31", "metric": okr_rules.RUNNER_SUCCESS})
+
+    def run_collector(self, now, error=None, job="github_actions", metric=okr_rules.RUNNER_SUCCESS):
+        def collect(moment, read):
+            if error:
+                raise RuntimeError(error)
+            return [metric_row(moment.strftime("%Y-%m-%d"), 97.0, metric)]
+
+        entry = collectors.Job(job, 3600.0, collect)
+        collectors.register(self.db, [entry], now)
+        return collectors.run_job(self.db, threading.Lock(), entry, lambda: now)["status"]
+
+    def entry(self, now, key=None):
+        return chart(charts.okr_charts(self.db, now), key or f"okr-{self.okr['id']}")
+
+    def card(self, entry):
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is not installed")
+        script = Path(__file__).with_name("okr_card.js")
+        done = subprocess.run([node, str(script)], input=json.dumps({"charts": [entry]}), capture_output=True,
+                              text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def test_a_healthy_collector_leaves_its_chart_as_it_was(self):
+        self.assertEqual(self.run_collector(NOW), "ok")
+        entry = self.entry(NOW + timedelta(hours=1))
+        self.assertIsNone(entry["stale"])
+        page = self.card(entry)
+        self.assertIn("✓ On target", page["card"])
+        self.assertIn("✓ On target", page["tip"])
+        self.assertIn("Latest: Fri, Dec 18, 2026", page["card"])
+        self.assertNotIn("Not up to date", page["card"])
+        self.assertNotIn("not up to date", page["updated"])
+
+    def test_a_failing_collector_marks_its_chart(self):
+        self.run_collector(NOW - timedelta(days=3))
+        self.assertEqual(self.run_collector(NOW, error="boom"), "failed")
+        entry = self.entry(NOW)
+        self.assertEqual(entry["stale"], {"reason": "failing", "last_success_at": "2026-12-15T12:00:00+00:00"})
+        page = self.card(entry)
+        self.assertIn("Not up to date", page["card"])
+        self.assertIn("Last value: Tue, Dec 15, 2026", page["card"])
+        self.assertIn("failed on its last run", page["card"])
+        self.assertIn("1 of 1 charts not up to date", page["updated"])
+        for text in page.values():
+            self.assertNotIn("On target", text)
+            self.assertNotIn("Latest:", text)
+
+    def test_a_failure_counts_even_when_the_last_success_is_recent(self):
+        self.run_collector(NOW - timedelta(hours=1))
+        self.run_collector(NOW, error="boom")
+        self.assertEqual(self.entry(NOW)["stale"]["reason"], "failing")
+
+    def test_a_retry_in_progress_still_counts_as_failing_until_it_succeeds(self):
+        self.run_collector(NOW - timedelta(hours=1), error="boom")
+        with self.db:
+            self.db.execute("UPDATE collector_jobs SET last_status = 'running'")
+        self.assertEqual(self.entry(NOW)["stale"], {"reason": "failing", "last_success_at": None})
+        self.assertIn("No value collected yet", self.card(self.entry(NOW))["card"])
+        self.run_collector(NOW)
+        self.assertIsNone(self.entry(NOW)["stale"])
+
+    def test_an_overdue_collector_marks_its_chart(self):
+        self.run_collector(NOW - timedelta(days=4))
+        entry = self.entry(NOW)
+        self.assertEqual(entry["stale"]["reason"], "overdue")
+        page = self.card(entry)
+        self.assertIn("Last value: Mon, Dec 14, 2026", page["card"])
+        self.assertIn("has missed its runs", page["card"])
+        self.assertNotIn("On target", page["card"] + page["tip"])
+
+    def test_only_the_charts_of_the_stopped_collector_are_marked(self):
+        self.run_collector(NOW, error="boom")
+        self.run_collector(NOW, job="demo", metric="new_series")
+        body = charts.okr_charts(self.db, NOW)
+        marked = {entry["metric"] for entry in body["charts"] if entry["stale"]}
+        self.assertEqual(marked, set(collectors.JOB_METRICS["github_actions"]))
+        self.run_collector(NOW, error="boom", job="demo", metric="new_series")
+        self.assertEqual(self.entry(NOW, "metric-new_series")["stale"]["reason"], "failing")
+
+    def test_an_okr_without_a_series_is_never_marked(self):
+        hand = store.create_okr(self.db, {"objective": "o", "key_result": "k", "target": 1, "target_date": "2027-03-31"})
+        self.run_collector(NOW, error="boom")
+        self.assertIsNone(self.entry(NOW, f"okr-{hand['id']}")["stale"])
 
 
 class OkrPageTest(ServerCase):
