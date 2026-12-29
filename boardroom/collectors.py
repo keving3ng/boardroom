@@ -125,8 +125,10 @@ def register(connection: sqlite3.Connection, jobs: list[Job], now: datetime) -> 
     names = [job.name for job in jobs]
     unconfigured = f"job NOT IN ({', '.join('?' * len(names))})"
     with connection:
-        connection.execute(f"UPDATE alerts SET resolved_at = ? WHERE resolved_at IS NULL AND {unconfigured}",
-                           (iso(now), *names))
+        connection.execute(
+            f"UPDATE alerts SET resolved_at = ? WHERE resolved_at IS NULL AND kind = ? AND {unconfigured}",
+            (iso(now), MISSED_RUN, *names),
+        )
         for job in jobs:
             connection.execute(
                 "INSERT INTO collector_jobs (job, interval_seconds, registered_at) VALUES (?, ?, ?) "
@@ -253,6 +255,27 @@ def check_missed(
             ).lastrowid
             raised.append({"id": alert_id, "job": row["job"], "kind": MISSED_RUN, "message": message,
                            "raised_at": iso(now)})
+    return raised
+
+
+def reconcile_alerts(
+    connection: sqlite3.Connection, kind: str, wanted: dict[str, str], now: datetime
+) -> list[dict[str, Any]]:
+    raised = []
+    with connection:
+        open_jobs = {
+            row[0] for row in connection.execute("SELECT job FROM alerts WHERE kind = ? AND resolved_at IS NULL", (kind,))
+        }
+        for job in sorted(open_jobs - wanted.keys()):
+            connection.execute("UPDATE alerts SET resolved_at = ? WHERE job = ? AND kind = ? AND resolved_at IS NULL",
+                               (iso(now), job, kind))
+        for job, message in wanted.items():
+            if job in open_jobs:
+                continue
+            alert_id = connection.execute(
+                "INSERT INTO alerts (job, kind, message, raised_at) VALUES (?, ?, ?, ?)", (job, kind, message, iso(now))
+            ).lastrowid
+            raised.append({"id": alert_id, "job": job, "kind": kind, "message": message, "raised_at": iso(now)})
     return raised
 
 

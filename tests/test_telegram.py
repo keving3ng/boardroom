@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from unittest import mock
 
-from boardroom import asks, sync, telegram, tokens
+from boardroom import asks, collectors, sync, telegram, tokens
 from boardroom import workbench as workbench_client
 from boardroom.server import build_server
 from boardroom.workbench import WorkbenchClient
@@ -967,6 +967,55 @@ class WebDecisionTest(TelegramServerCase):
         self.assertEqual(self.request(f"/asks/{ask['id']}/resolve", b"[]", token=self.owner)[0], 400)
         self.assertEqual(self.decide({"id": 99}, "approved"), (404, {"error": "ask_not_found"}))
         self.assertEqual(self.get(f"/asks/{ask['id']}")[1]["presses"], [])
+
+
+class PostGiveUpTest(TelegramServerCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.alerts: list[dict[str, Any]] = []
+        self.bot.notify = self.alerts.append
+        self.bot.report = lambda line: None
+        self.bot.post_pending()
+
+    def open_alerts(self) -> list[dict[str, Any]]:
+        return self.get("/alerts?open=1")[1]["alerts"]
+
+    def test_an_always_refused_post_stops_at_the_limit_with_one_alert_until_decided(self) -> None:
+        self.api.fail.add("sendMessage")
+        ask = self.ask()
+        for _ in range(asks.MAX_POST_REFUSALS + 3):
+            self.bot.post_pending()
+
+        self.assertEqual(len(self.api.called("sendMessage")), asks.MAX_POST_REFUSALS)
+        self.assertEqual([(alert["job"], alert["kind"]) for alert in self.alerts],
+                         [(f"ask-{ask['id']}", telegram.ASK_POST_GAVE_UP)])
+        self.assertIn("not enough rights", self.alerts[0]["message"])
+        self.assertEqual([alert["id"] for alert in self.open_alerts()], [self.alerts[0]["id"]])
+        status = self.get("/telegram/status")[1]
+        self.assertEqual((status["asks_waiting_to_post"], status["asks_post_given_up"]), (0, 1))
+
+        collectors.register(self.server.connection, self.server.collector_scheduler.jobs,
+                            self.server.collector_scheduler.clock())
+        self.bot.post_pending()
+        self.assertEqual((len(self.alerts), len(self.open_alerts())), (1, 1))
+
+        owner = tokens.mint(self.server.connection, "kevin", [tokens.APPROVE])["token"]
+        body = json.dumps({"resolution": "approved"}).encode()
+        self.assertEqual(self.request(f"/asks/{ask['id']}/resolve", body, token=owner)[0], 200)
+        self.bot.post_pending()
+        self.assertEqual((len(self.alerts), self.open_alerts()), (1, []))
+
+    def test_an_outage_is_retried_past_the_limit_without_an_alert(self) -> None:
+        self.api.fail.add("sendMessage")
+        self.api.fail_status = 502
+        ask = self.ask()
+        for _ in range(asks.MAX_POST_REFUSALS + 2):
+            self.bot.post_pending()
+        self.assertEqual(len(self.api.called("sendMessage")), asks.MAX_POST_REFUSALS + 2)
+        self.assertEqual((self.alerts, self.open_alerts()), ([], []))
+        self.api.fail.clear()
+        self.bot.post_pending()
+        self.assertIsNotNone(self.get(f"/asks/{ask['id']}")[1]["posted_at"])
 
 
 class AskRoutesTest(ServerCase):

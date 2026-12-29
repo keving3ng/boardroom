@@ -29,6 +29,10 @@ VIA_TELEGRAM = "telegram"
 VIA_WEB = "web"
 PRIVATE_COLUMNS = ("workbench_shown", "message_outdated")
 STATUSES = (OPEN, APPROVED, REJECTED)
+MAX_POST_REFUSALS = 5
+WAITING_TO_POST = (
+    "status = 'open' AND (posted_at IS NULL OR (workbench_ask_id IS NOT NULL AND workbench_shown IS NULL))"
+)
 
 ASK_SCHEMA = """
 CREATE TABLE IF NOT EXISTS asks (
@@ -47,6 +51,7 @@ CREATE TABLE IF NOT EXISTS asks (
     posted_at TEXT,
     post_attempts INTEGER NOT NULL DEFAULT 0,
     post_error TEXT,
+    post_refusals INTEGER NOT NULL DEFAULT 0,
     resolved_at TEXT,
     resolved_by TEXT,
     resolved_telegram_id TEXT,
@@ -83,6 +88,8 @@ def ensure_ask_schema(connection: sqlite3.Connection) -> None:
         connection.execute("ALTER TABLE asks ADD COLUMN workbench_shown TEXT")
     if "message_outdated" not in columns:
         connection.execute("ALTER TABLE asks ADD COLUMN message_outdated INTEGER NOT NULL DEFAULT 0")
+    if "post_refusals" not in columns:
+        connection.execute("ALTER TABLE asks ADD COLUMN post_refusals INTEGER NOT NULL DEFAULT 0")
     if "via" not in {row[1] for row in connection.execute("PRAGMA table_info(ask_presses)")}:
         connection.execute("ALTER TABLE ask_presses ADD COLUMN via TEXT NOT NULL DEFAULT 'telegram'")
     connection.commit()
@@ -160,9 +167,14 @@ def list_asks(connection: sqlite3.Connection, status: str | None = None) -> list
 
 def unposted(connection: sqlite3.Connection) -> list[dict[str, Any]]:
     rows = connection.execute(
-        "SELECT * FROM asks WHERE status = ? AND (posted_at IS NULL "
-        "OR (workbench_ask_id IS NOT NULL AND workbench_shown IS NULL)) ORDER BY id",
-        (OPEN,),
+        f"SELECT * FROM asks WHERE {WAITING_TO_POST} AND post_refusals < ? ORDER BY id", (MAX_POST_REFUSALS,)
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def post_given_up(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = connection.execute(
+        f"SELECT * FROM asks WHERE {WAITING_TO_POST} AND post_refusals >= ? ORDER BY id", (MAX_POST_REFUSALS,)
     ).fetchall()
     return [dict(row) for row in rows]
 
@@ -225,10 +237,12 @@ def showed_the_question(ask: dict[str, Any], message: tuple[str, int] | None) ->
     return ask["workbench_shown"] is not None and message == (ask["chat_id"], ask["message_id"])
 
 
-def mark_post_failed(connection: sqlite3.Connection, ask_id: int, error: str) -> None:
+def mark_post_failed(connection: sqlite3.Connection, ask_id: int, error: str, refused: bool) -> None:
     with connection:
         connection.execute(
-            "UPDATE asks SET post_attempts = post_attempts + 1, post_error = ? WHERE id = ?", (error, ask_id)
+            "UPDATE asks SET post_attempts = post_attempts + 1, post_refusals = post_refusals + ?, post_error = ? "
+            "WHERE id = ?",
+            (int(refused), error, ask_id),
         )
 
 

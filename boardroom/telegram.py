@@ -25,10 +25,11 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-from boardroom import asks
+from boardroom import asks, collectors
 from boardroom.store import MAX_INTEGER, InvalidInput
 from boardroom.workbench import WorkbenchError
 
@@ -51,6 +52,7 @@ NO_BACKLOG = "none"
 # Telegram refused this edit itself, so asking again rarely helps. A bad token (401, 404) breaks every call, not one edit.
 REFUSED_STATUSES = (400, 403)
 MAX_EDIT_REFUSALS = 5
+ASK_POST_GAVE_UP = "ask_post_gave_up"
 # Seconds to wait after the first, second, ... failed edit in a row; the last one repeats.
 EDIT_RETRY_DELAYS = (0, 30, 120, 600)
 # Three asks with the longest question and detail stay under Telegram's 4096-character limit.
@@ -196,6 +198,12 @@ def failed_edit_retry(previous: dict[str, Any] | None, error: TelegramError, now
     }
 
 
+def post_refused(error: Exception) -> bool:
+    if not isinstance(error, TelegramError):
+        return True
+    return error.status in REFUSED_STATUSES and TOPIC_GONE not in str(error)
+
+
 def topic_thread(connection: sqlite3.Connection, chat_id: str, name: str) -> int | None:
     row = connection.execute(
         "SELECT message_thread_id FROM telegram_topics WHERE chat_id = ? AND name = ?", (chat_id, name)
@@ -336,6 +344,7 @@ class Bot:
         poll_timeout: int = DEFAULT_POLL_TIMEOUT,
         report: Callable[[str], None] | None = None,
         source: AskSource | None = None,
+        notify: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.connection = connection
         self.source = source
@@ -346,6 +355,7 @@ class Bot:
         self.approver_name = approver_name
         self.poll_timeout = poll_timeout
         self.report = report or (lambda line: print(line, file=sys.stderr))
+        self.notify = notify or (lambda alert: self.report(f"ALERT {alert['kind']}: {alert['message']}"))
         self.clock: Callable[[], float] = time.time
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="telegram-bot", daemon=True)
@@ -374,11 +384,28 @@ class Bot:
         return self.locked(topic_thread, self.chat_id, name)
 
     def post_pending(self) -> int:
+        posted = self.post_backlog_or_new_asks()
+        self.alert_posts_given_up()
+        return posted
+
+    def post_backlog_or_new_asks(self) -> int:
         if self.locked(get_state, BACKLOG_KEY) is None:
             return self.post_backlog_summary()
         self.refresh_backlog_summary()
         self.update_outdated_messages()
         return self.post_new_asks()
+
+    def alert_posts_given_up(self) -> None:
+        wanted = {
+            f"ask-{ask['id']}": (
+                f"ask {ask['id']} was refused by Telegram {ask['post_refusals']} times and is no longer posted; "
+                f"decide it on the web. Last error: {ask['post_error']}"
+            )
+            for ask in self.locked(asks.post_given_up)
+        }
+        now = datetime.fromtimestamp(self.clock(), timezone.utc)
+        for alert in self.locked(collectors.reconcile_alerts, ASK_POST_GAVE_UP, wanted, now):
+            self.notify(alert)
 
     def post_backlog_summary(self) -> int:
         """First start: every ask already waiting goes into one message. A failed send is retried next round."""
@@ -398,7 +425,7 @@ class Bot:
             if TOPIC_GONE in str(error):
                 self.locked(forget_topic, self.chat_id, asks.DEFAULT_TOPIC)
             for ask_id in ask_ids:
-                self.locked(asks.mark_post_failed, ask_id, str(error))
+                self.locked(asks.mark_post_failed, ask_id, str(error), post_refused(error))
             self.report(f"telegram post of the backlog summary failed: {error}")
             return 0
         self.locked(store_backlog_summary, ask_ids, thread, summary)
@@ -486,7 +513,7 @@ class Bot:
             except (TelegramError, KeyError, TypeError, ValueError) as error:
                 if TOPIC_GONE in str(error):
                     self.locked(forget_topic, self.chat_id, ask["topic"])
-                self.locked(asks.mark_post_failed, ask["id"], str(error))
+                self.locked(asks.mark_post_failed, ask["id"], str(error), post_refused(error))
                 self.report(f"telegram post of ask {ask['id']} failed: {error}")
         return posted
 
@@ -599,11 +626,13 @@ def telegram_status(connection: sqlite3.Connection, bot: Bot | None) -> dict[str
         for name, thread in connection.execute("SELECT name, message_thread_id FROM telegram_topics ORDER BY name")
     ]
     pending = len(asks.unposted(connection))
+    given_up = len(asks.post_given_up(connection))
     return {
         "enabled": bot is not None,
         "approver_set": bool(bot and bot.approver_id),
         "topics": topics,
         "asks_waiting_to_post": pending,
+        "asks_post_given_up": given_up,
         "last_poll_at": get_state(connection, "last_poll_at"),
         "last_error": get_state(connection, "last_error"),
     }
@@ -614,6 +643,7 @@ def bot_from_environment(
     connection: sqlite3.Connection,
     lock: threading.Lock,
     source: AskSource | None = None,
+    notify: Callable[[dict[str, Any]], None] | None = None,
 ) -> Bot | None:
     token_file = environ.get(TOKEN_FILE_ENV)
     if token_file:
@@ -641,4 +671,5 @@ def bot_from_environment(
         environ.get(APPROVER_NAME_ENV, "").strip() or DEFAULT_APPROVER_NAME,
         int(environ.get(POLL_TIMEOUT_ENV, DEFAULT_POLL_TIMEOUT)),
         source=source,
+        notify=notify,
     )
