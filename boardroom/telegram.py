@@ -52,7 +52,7 @@ NO_BACKLOG = "none"
 # Telegram refused this edit itself, so asking again rarely helps. A bad token (401, 404) breaks every call, not one edit.
 REFUSED_STATUSES = (400, 403)
 MAX_EDIT_REFUSALS = 5
-ASK_POST_GAVE_UP = "ask_post_gave_up"
+ASK_POST_KEPT_REFUSED = "ask_post_kept_refused"
 # Seconds to wait after the first, second, ... failed edit in a row; the last one repeats.
 EDIT_RETRY_DELAYS = (0, 30, 120, 600)
 # Three asks with the longest question and detail stay under Telegram's 4096-character limit.
@@ -385,7 +385,7 @@ class Bot:
 
     def post_pending(self) -> int:
         posted = self.post_backlog_or_new_asks()
-        self.alert_posts_given_up()
+        self.alert_posts_kept_refused()
         return posted
 
     def post_backlog_or_new_asks(self) -> int:
@@ -395,21 +395,21 @@ class Bot:
         self.update_outdated_messages()
         return self.post_new_asks()
 
-    def alert_posts_given_up(self) -> None:
+    def alert_posts_kept_refused(self) -> None:
         wanted = {
             f"ask-{ask['id']}": (
-                f"ask {ask['id']} was refused by Telegram {ask['post_refusals']} times and is no longer posted; "
-                f"decide it on the web. Last error: {ask['post_error']}"
+                f"ask {ask['id']} was refused by Telegram {asks.MAX_POST_REFUSALS} times and is now tried once every "
+                f"{asks.REFUSED_POST_RETRY_SECONDS} s. Last error: {ask['post_error']}"
             )
-            for ask in self.locked(asks.post_given_up)
+            for ask in self.locked(asks.post_kept_refused)
         }
         now = datetime.fromtimestamp(self.clock(), timezone.utc)
-        for alert in self.locked(collectors.reconcile_alerts, ASK_POST_GAVE_UP, wanted, now):
+        for alert in self.locked(collectors.reconcile_alerts, ASK_POST_KEPT_REFUSED, wanted, now):
             self.notify(alert)
 
     def post_backlog_summary(self) -> int:
         """First start: every ask already waiting goes into one message. A failed send is retried next round."""
-        backlog = [ask for ask in self.locked(asks.unposted) if not ask["workbench_ask_id"]]
+        backlog = [ask for ask in self.locked(asks.unposted, self.clock()) if not ask["workbench_ask_id"]]
         if not backlog:
             self.locked(set_state, BACKLOG_KEY, NO_BACKLOG)
             return 0
@@ -425,7 +425,7 @@ class Bot:
             if TOPIC_GONE in str(error):
                 self.locked(forget_topic, self.chat_id, asks.DEFAULT_TOPIC)
             for ask_id in ask_ids:
-                self.locked(asks.mark_post_failed, ask_id, str(error), post_refused(error))
+                self.locked(asks.mark_post_failed, ask_id, str(error), post_refused(error), self.clock())
             self.report(f"telegram post of the backlog summary failed: {error}")
             return 0
         self.locked(store_backlog_summary, ask_ids, thread, summary)
@@ -482,7 +482,7 @@ class Bot:
 
     def post_new_asks(self) -> int:
         posted = 0
-        pending = self.locked(asks.unposted)
+        pending = self.locked(asks.unposted, self.clock())
         listed: list[dict[str, Any]] = []
         unread = None
         if any(ask["workbench_ask_id"] for ask in pending):
@@ -513,7 +513,7 @@ class Bot:
             except (TelegramError, KeyError, TypeError, ValueError) as error:
                 if TOPIC_GONE in str(error):
                     self.locked(forget_topic, self.chat_id, ask["topic"])
-                self.locked(asks.mark_post_failed, ask["id"], str(error), post_refused(error))
+                self.locked(asks.mark_post_failed, ask["id"], str(error), post_refused(error), self.clock())
                 self.report(f"telegram post of ask {ask['id']} failed: {error}")
         return posted
 
@@ -625,14 +625,14 @@ def telegram_status(connection: sqlite3.Connection, bot: Bot | None) -> dict[str
         {"name": name, "message_thread_id": thread}
         for name, thread in connection.execute("SELECT name, message_thread_id FROM telegram_topics ORDER BY name")
     ]
-    pending = len(asks.unposted(connection))
-    given_up = len(asks.post_given_up(connection))
+    kept_refused = len(asks.post_kept_refused(connection))
+    pending = len(asks.unposted(connection, time.time()))
     return {
         "enabled": bot is not None,
         "approver_set": bool(bot and bot.approver_id),
         "topics": topics,
         "asks_waiting_to_post": pending,
-        "asks_post_given_up": given_up,
+        "asks_post_kept_refused": kept_refused,
         "last_poll_at": get_state(connection, "last_poll_at"),
         "last_error": get_state(connection, "last_error"),
     }

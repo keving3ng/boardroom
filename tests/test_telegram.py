@@ -969,7 +969,7 @@ class WebDecisionTest(TelegramServerCase):
         self.assertEqual(self.get(f"/asks/{ask['id']}")[1]["presses"], [])
 
 
-class PostGiveUpTest(TelegramServerCase):
+class RefusedPostTest(TelegramServerCase):
     def setUp(self) -> None:
         super().setUp()
         self.alerts: list[dict[str, Any]] = []
@@ -988,11 +988,11 @@ class PostGiveUpTest(TelegramServerCase):
 
         self.assertEqual(len(self.api.called("sendMessage")), asks.MAX_POST_REFUSALS)
         self.assertEqual([(alert["job"], alert["kind"]) for alert in self.alerts],
-                         [(f"ask-{ask['id']}", telegram.ASK_POST_GAVE_UP)])
+                         [(f"ask-{ask['id']}", telegram.ASK_POST_KEPT_REFUSED)])
         self.assertIn("not enough rights", self.alerts[0]["message"])
         self.assertEqual([alert["id"] for alert in self.open_alerts()], [self.alerts[0]["id"]])
         status = self.get("/telegram/status")[1]
-        self.assertEqual((status["asks_waiting_to_post"], status["asks_post_given_up"]), (0, 1))
+        self.assertEqual((status["asks_waiting_to_post"], status["asks_post_kept_refused"]), (0, 1))
 
         collectors.register(self.server.connection, self.server.collector_scheduler.jobs,
                             self.server.collector_scheduler.clock())
@@ -1004,6 +1004,28 @@ class PostGiveUpTest(TelegramServerCase):
         self.assertEqual(self.request(f"/asks/{ask['id']}/resolve", body, token=owner)[0], 200)
         self.bot.post_pending()
         self.assertEqual((len(self.alerts), self.open_alerts()), (1, []))
+
+    def test_a_refused_linked_ask_is_tried_hourly_and_posted_once_telegram_accepts_it(self) -> None:
+        now = 1_000_000.0
+        self.bot.clock = lambda: now
+        self.api.fail.add("sendMessage")
+        ask = self.linked_ask("ASK-9")
+        for _ in range(asks.MAX_POST_REFUSALS + 3):
+            self.bot.post_pending()
+        now += asks.REFUSED_POST_RETRY_SECONDS
+        self.bot.post_pending()
+        self.bot.post_pending()
+        self.assertEqual(len(self.api.called("sendMessage")), asks.MAX_POST_REFUSALS + 1)
+        self.assertEqual((len(self.alerts), len(self.open_alerts())), (1, 1))
+
+        self.api.fail.clear()
+        now += asks.REFUSED_POST_RETRY_SECONDS
+        self.bot.post_pending()
+        self.assertIn("Spend $40", self.api.called("sendMessage")[-1]["text"])
+        self.assertEqual((len(self.alerts), self.open_alerts()), (1, []))
+        self.api.press(ask["id"], "approve", KEVIN, message_id=self.posted_message(ask["id"]))
+        self.bot.run_once(0)
+        self.assertEqual(self.get(f"/asks/{ask['id']}")[1]["status"], "approved")
 
     def test_an_outage_is_retried_past_the_limit_without_an_alert(self) -> None:
         self.api.fail.add("sendMessage")
