@@ -2,8 +2,9 @@
 
 An ask is created open. The bot posts it with Approve and Reject buttons and stores where it landed.
 Only a press from the configured approver's Telegram id, or the owner on the web route, resolves it; every
-press and web decision, refused ones too, is kept in ask_presses with where it came from (via). An ask linked to a Workbench ask can be decided only on the message that showed
-Workbench's own question (kept in workbench_shown). When an ask carries a workbench_ask_id, its resolution is also queued as an
+press and web decision, refused ones too, is kept in ask_presses with where it came from (via). A press counts only on
+the message stored as showing that ask. An ask linked to a Workbench ask keeps no question or detail of the caller's: what
+Kevin was shown is Workbench's own question (kept in workbench_shown), returned as shown_text once the ask is decided. When an ask carries a workbench_ask_id, its resolution is also queued as an
 resolution for the Workbench sync to post to POST /api/boardroom/asks/{id}/resolve, with the
 Workbench ask's version (workbench_ask_version, default 1) and the approver's Telegram id.
 """
@@ -32,7 +33,7 @@ STATUSES = (OPEN, APPROVED, REJECTED)
 MAX_POST_REFUSALS = 5
 REFUSED_POST_RETRY_SECONDS = 3600
 WAITING_TO_POST = (
-    "status = 'open' AND (posted_at IS NULL OR (workbench_ask_id IS NOT NULL AND workbench_shown IS NULL))"
+    "status = 'open' AND (message_id IS NULL OR (workbench_ask_id IS NOT NULL AND workbench_shown IS NULL))"
 )
 
 ASK_SCHEMA = """
@@ -125,12 +126,14 @@ def _text(fields: dict[str, Any], name: str, limit: int, required: bool) -> str:
 def create_ask(connection: sqlite3.Connection, fields: Any, participant: str) -> dict[str, Any]:
     if not isinstance(fields, dict):
         raise InvalidInput("body must be a JSON object")
-    question = _text(fields, "question", MAX_QUESTION, required=True)
+    workbench_ask_id = _text(fields, "workbench_ask_id", 128, required=False) or None
+    question = _text(fields, "question", MAX_QUESTION, required=workbench_ask_id is None)
     detail = _text(fields, "detail", MAX_DETAIL, required=False)
+    if workbench_ask_id:
+        question, detail = "", ""
     topic = _text(fields, "topic", MAX_TOPIC, required=False) or DEFAULT_TOPIC
     if any(not c.isprintable() for c in topic):
         raise InvalidInput("topic must be printable text")
-    workbench_ask_id = _text(fields, "workbench_ask_id", 128, required=False) or None
     workbench_ask_version = _version(fields, workbench_ask_id)
     with connection:
         cursor = connection.execute(
@@ -159,7 +162,18 @@ def get_ask(connection: sqlite3.Connection, ask_id: int) -> dict[str, Any]:
 
 def public_view(ask: dict[str, Any]) -> dict[str, Any]:
     """An ask as the API returns it: Workbench's text stays with Workbench's readers and the approver."""
-    return {name: value for name, value in ask.items() if name not in PRIVATE_COLUMNS}
+    shown = {name: value for name, value in ask.items() if name not in PRIVATE_COLUMNS}
+    if ask["workbench_ask_id"]:
+        shown.update(question="", detail="")
+    return shown
+
+
+def read_back(ask: dict[str, Any]) -> dict[str, Any]:
+    """One ask as GET returns it: a decided linked ask carries the text the decision was made on."""
+    shown = public_view(ask)
+    if ask["workbench_ask_id"] and ask["status"] != OPEN:
+        shown["shown_text"] = ask["workbench_shown"]
+    return shown
 
 
 def list_asks(connection: sqlite3.Connection, status: str | None = None) -> list[dict[str, Any]]:
@@ -237,10 +251,10 @@ def mark_held(connection: sqlite3.Connection, ask_id: int, reason: str) -> None:
 
 
 def showed_the_question(ask: dict[str, Any], message: tuple[str, int] | None) -> bool:
-    """Whether a press on this message was made with the real question in view."""
-    if not ask["workbench_ask_id"]:
-        return True
-    return ask["workbench_shown"] is not None and message == (ask["chat_id"], ask["message_id"])
+    """Whether a press on this message was made with the ask's own question in view."""
+    if message is None or message != (ask["chat_id"], ask["message_id"]):
+        return False
+    return not ask["workbench_ask_id"] or ask["workbench_shown"] is not None
 
 
 def mark_post_failed(
@@ -269,7 +283,7 @@ def press(
 
     Outcomes: "resolved" (the approver pressed an open ask), "not_approver" (anyone else; nothing
     changes), "already_resolved" (the approver pressed an ask that was already decided), "not_shown" (the
-    pressed message did not show the Workbench question; nothing changes).
+    pressed message is not the one that showed this ask; nothing changes).
     """
     if action not in ACTIONS:
         raise InvalidInput("action must be approve or reject")

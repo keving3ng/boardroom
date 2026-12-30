@@ -143,6 +143,30 @@ class TelegramServerCase(ServerCase):
         return self.get(f"/asks/{ask_id}")[1]["message_id"]
 
 
+class TapOnOwnMessageTest(TelegramServerCase):
+    def test_linked_and_unlinked_asks_resolve_from_kevins_tap_on_their_own_message(self) -> None:
+        self.bot.run_once(0)
+        linked, plain = self.linked_ask("ASK-8"), self.ask()
+        self.bot.run_once(0)
+        for ask in (linked, plain):
+            self.api.press(ask["id"], "approve", KEVIN, message_id=self.posted_message(ask["id"]))
+        self.bot.run_once(0)
+        for ask in (linked, plain):
+            self.assertEqual(self.get(f"/asks/{ask['id']}")[1]["status"], "approved")
+
+    def test_an_open_ask_without_a_stored_message_is_posted_again_and_decided_there(self) -> None:
+        self.bot.run_once(0)
+        ask = self.ask()
+        with self.server.connection:
+            self.server.connection.execute("UPDATE asks SET posted_at = 'earlier' WHERE id = ?", (ask["id"],))
+        self.api.press(ask["id"], "approve", KEVIN, message_id=400)
+        self.bot.run_once(0)
+        self.assertEqual(self.get(f"/asks/{ask['id']}")[1]["status"], "open")
+        self.api.press(ask["id"], "approve", KEVIN, message_id=self.posted_message(ask["id"]))
+        self.bot.run_once(0)
+        self.assertEqual(self.get(f"/asks/{ask['id']}")[1]["status"], "approved")
+
+
 class SimulatedCrash(BaseException):
     """Stands for the process stopping: no handler in Boardroom may catch it."""
 
@@ -701,8 +725,9 @@ class AskThroughTelegramTest(TelegramServerCase):
         self.bot.run_once(0)
         self.assertEqual(self.get(f"/asks/{ask['id']}")[1]["status"], "approved")
         self.assertTrue(self.api.called("editMessageText")[-1]["text"].startswith(sent))
-        for record in (self.get(f"/asks/{ask['id']}")[1], self.get("/asks")[1]["asks"][0]):
-            self.assertNotIn("Spend $40", json.dumps(record))
+        record = self.get(f"/asks/{ask['id']}")[1]
+        self.assertEqual((record["question"], record["detail"], record["shown_text"]), ("", "", sent))
+        self.assertNotIn("Spend $40", json.dumps(self.get("/asks")[1]))
 
     def test_a_linked_ask_is_held_until_its_question_can_be_shown_whole(self) -> None:
         question = {"what": "Ship?", "why": "Ready.", "default_action": "Wait.", "version": 1}
@@ -1106,7 +1131,9 @@ class TelegramConfigTest(unittest.TestCase):
         self.assertEqual(asks.press(connection, ask["id"], "approve", KEVIN, None, "kevin")["outcome"], "not_approver")
         self.assertEqual(asks.press(connection, ask["id"], "approve", STRANGER, KEVIN, "kevin")["outcome"],
                          "not_approver")
-        self.assertEqual(asks.press(connection, ask["id"], "approve", KEVIN, KEVIN, "kevin")["outcome"], "resolved")
+        asks.mark_posted(connection, ask["id"], CHAT, 77, 400)
+        self.assertEqual(asks.press(connection, ask["id"], "approve", KEVIN, KEVIN, "kevin", (CHAT, 400))["outcome"],
+                         "resolved")
 
     def test_callback_data_parsing(self) -> None:
         self.assertEqual(telegram.parse_callback("ask:12:approve"), (12, "approve"))

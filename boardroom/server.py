@@ -185,7 +185,7 @@ def make_handler(
             """The owner, who may decide it here, also gets the Workbench question a linked ask stands for."""
             caller = self.authorize(None)
             ask = locked(asks.get_ask, ask_id)
-            shown = asks.public_view(ask)
+            shown = asks.read_back(ask)
             if caller["participant"] == model_settings.OWNER and tokens.APPROVE in caller["capabilities"]:
                 shown["workbench_question"] = ask["workbench_shown"]
             return shown

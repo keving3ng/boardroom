@@ -578,7 +578,7 @@ class Bot:
         if result["outcome"] == "not_approver":
             return [("answerCallbackQuery", {**answer, "text": "Only Kevin can approve asks.", "show_alert": True})]
         if result["outcome"] == "not_shown":
-            text = "Not recorded: this message did not show the Workbench question. Use the one that does."
+            text = "Not recorded: this is not the message that shows this ask. Use the one that does."
             return [("answerCallbackQuery", {**answer, "text": text, "show_alert": True})]
         label = LABELS[ask["status"]]
         text = f"Already {label.lower()}." if result["outcome"] == "already_resolved" else f"{label}."
