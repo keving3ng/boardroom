@@ -233,13 +233,13 @@ def render_ask(ask: dict[str, Any]) -> asks.Rendering:
     if ask.get("workbench_shown"):
         return asks.Rendering(ask["workbench_shown"], True)
     parts = [f"Ask #{ask['id']}: {one_line(ask['question'])}"]
-    whole = True
+    whole = drops_nothing(ask["question"], ask["created_by"])
     if ask["detail"]:
         detail = quoted(ask["detail"])
-        whole = detail.whole
+        whole = whole and detail.whole and drops_nothing(ask["detail"])
         parts.append(f"Details:\n{detail.text}")
     parts.append(f"From {one_line(ask['created_by'])}")
-    return asks.Rendering("\n\n".join(parts), whole)
+    return asks.Rendering("\n\n".join(parts), whole, topic_shown=True)
 
 
 def ask_text(ask: dict[str, Any]) -> str:
@@ -309,24 +309,33 @@ def one_line(text: str) -> str:
     return visible_text(text) or NO_VISIBLE_TEXT
 
 
-def visible_text(text: str) -> str:
-    """Text on one line: breaks, control and blank characters become single spaces; bidi controls are dropped."""
-    spaced = "".join(
+def spaced_text(text: str) -> str:
+    return "".join(
         " " if c.isspace() or c in BLANK_CHARACTERS or unicodedata.category(c) == "Cc" else c for c in text
     )
-    return " ".join("".join(c for c in spaced if c.isprintable()).split())
+
+
+def visible_text(text: str) -> str:
+    """Text on one line: breaks, control and blank characters become single spaces; other unprintables are dropped."""
+    return " ".join("".join(c for c in spaced_text(text) if c.isprintable()).split())
+
+
+def drops_nothing(*texts: str) -> bool:
+    return all(visible_text(text) and spaced_text(text).isprintable() for text in texts)
 
 
 def summary_entry(ask: dict[str, Any]) -> asks.Rendering:
     lines = [f"#{ask['id']}: {one_line(ask['question'])}"]
-    whole = True
+    whole = drops_nothing(ask["question"], ask["created_by"])
     if ask["detail"]:
         detail = one_line(ask["detail"])
-        whole = len(detail) <= SUMMARY_DETAIL_SHOWN
-        cut = "" if whole else " (cut)"
+        fits = len(detail) <= SUMMARY_DETAIL_SHOWN
+        whole = whole and fits and drops_nothing(ask["detail"])
+        cut = "" if fits else " (cut)"
         lines.append(f"Detail: {detail[:SUMMARY_DETAIL_SHOWN]}{cut}")
     lines.append(f"From {one_line(ask['created_by'])}")
-    return asks.Rendering("\n".join(lines), whole)
+    topic_shown = ask.get("topic") == asks.DEFAULT_TOPIC
+    return asks.Rendering("\n".join(lines), whole, topic_shown)
 
 
 def still_open_unlinked(backlog: list[dict[str, Any]]) -> list[dict[str, Any]]:

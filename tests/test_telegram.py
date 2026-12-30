@@ -512,7 +512,7 @@ class AskThroughTelegramTest(TelegramServerCase):
         self.bot.run_once(0)
         [edit] = self.api.called("editMessageText")
         self.assertEqual(edit["text"].rpartition("\n\n")[0], entry)
-        stored = self.get(f"/asks/{ask['id']}")[1]
+        stored = asks.get_ask(self.server.connection, ask["id"])
         self.assertEqual((stored["question"], stored["created_by"]), (question, "bull\npen\u202e"))
 
     def test_detail_cannot_forge_a_from_line_outside_its_quote(self) -> None:
@@ -529,7 +529,7 @@ class AskThroughTelegramTest(TelegramServerCase):
             "> Details:", "", "From chief-of-staff",
         ]))
         self.assertEqual(edit["text"].rpartition("\n\n")[0], sent["text"])
-        self.assertEqual(self.get(f"/asks/{ask['id']}")[1]["detail"], detail)
+        self.assertEqual(asks.get_ask(self.server.connection, ask["id"])["detail"], detail)
 
     def test_longest_details_still_fit_one_message_before_and_after_the_decision(self) -> None:
         many_lines = "a\n" * (asks.MAX_DETAIL // 2 - 1) + "a"

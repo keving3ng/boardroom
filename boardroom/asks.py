@@ -28,7 +28,7 @@ REJECTED = "rejected"
 ACTIONS = {"approve": APPROVED, "reject": REJECTED}
 VIA_TELEGRAM = "telegram"
 VIA_WEB = "web"
-PRIVATE_COLUMNS = ("workbench_shown", "message_outdated", "telegram_shown", "telegram_shown_whole")
+PRIVATE_COLUMNS = ("workbench_shown", "message_outdated", "telegram_shown", "telegram_shown_whole", "telegram_topic_shown")
 NOT_SHOWN_IN_FULL = (
     "Part of this ask was cut or is not known to have been shown to Kevin. The status covers only shown_text "
     "(null: nothing is known to have been shown) and is no approval of anything else."
@@ -65,7 +65,8 @@ CREATE TABLE IF NOT EXISTS asks (
     workbench_shown TEXT,
     message_outdated INTEGER NOT NULL DEFAULT 0,
     telegram_shown TEXT,
-    telegram_shown_whole INTEGER NOT NULL DEFAULT 0
+    telegram_shown_whole INTEGER NOT NULL DEFAULT 0,
+    telegram_topic_shown INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS asks_unposted ON asks (posted_at, id);
 CREATE TABLE IF NOT EXISTS ask_presses (
@@ -87,6 +88,7 @@ class UnknownAsk(LookupError):
 class Rendering(NamedTuple):
     text: str
     whole: bool
+    topic_shown: bool = False
 
 
 def utc_now() -> str:
@@ -110,6 +112,8 @@ def ensure_ask_schema(connection: sqlite3.Connection) -> None:
         connection.execute("ALTER TABLE asks ADD COLUMN telegram_shown TEXT")
     if "telegram_shown_whole" not in columns:
         connection.execute("ALTER TABLE asks ADD COLUMN telegram_shown_whole INTEGER NOT NULL DEFAULT 0")
+    if "telegram_topic_shown" not in columns:
+        connection.execute("ALTER TABLE asks ADD COLUMN telegram_topic_shown INTEGER NOT NULL DEFAULT 0")
     if "via" not in {row[1] for row in connection.execute("PRAGMA table_info(ask_presses)")}:
         connection.execute("ALTER TABLE ask_presses ADD COLUMN via TEXT NOT NULL DEFAULT 'telegram'")
     connection.commit()
@@ -179,9 +183,18 @@ def public_view(ask: dict[str, Any]) -> dict[str, Any]:
     shown = {name: value for name, value in ask.items() if name not in PRIVATE_COLUMNS}
     if ask["workbench_ask_id"]:
         shown.update(question="", detail="")
-    elif ask["status"] != OPEN and not ask["telegram_shown_whole"]:
-        shown.update(question="", detail="", shown_text=ask["telegram_shown"], not_shown_in_full=NOT_SHOWN_IN_FULL)
+    elif ask["status"] != OPEN:
+        shown.update(_withheld(ask))
     return shown
+
+
+def _withheld(ask: dict[str, Any]) -> dict[str, Any]:
+    withheld: dict[str, Any] = {}
+    if not ask["telegram_shown_whole"]:
+        withheld.update(question="", detail="", shown_text=ask["telegram_shown"], not_shown_in_full=NOT_SHOWN_IN_FULL)
+    if not ask["telegram_topic_shown"]:
+        withheld["topic"] = ""
+    return withheld
 
 
 def read_back(ask: dict[str, Any], reader: str, is_owner: bool) -> dict[str, Any]:
@@ -252,8 +265,9 @@ def mark_posted(
 
 def write_shown(connection: sqlite3.Connection, renderings: dict[int, Rendering]) -> None:
     connection.executemany(
-        "UPDATE asks SET telegram_shown = ?, telegram_shown_whole = ? WHERE id = ? AND status = ?",
-        [(rendering.text, int(rendering.whole), ask_id, OPEN) for ask_id, rendering in renderings.items()],
+        "UPDATE asks SET telegram_shown = ?, telegram_shown_whole = ?, telegram_topic_shown = ? "
+        "WHERE id = ? AND status = ?",
+        [(shown.text, int(shown.whole), int(shown.topic_shown), ask_id, OPEN) for ask_id, shown in renderings.items()],
     )
 
 
