@@ -4,7 +4,7 @@ An ask is created open. The bot posts it with Approve and Reject buttons and sto
 Only a press from the configured approver's Telegram id, or the owner on the web route, resolves it; every
 press and web decision, refused ones too, is kept in ask_presses with where it came from (via). A press counts only on
 the message stored as showing that ask. An ask linked to a Workbench ask keeps no question or detail of the caller's: what
-Kevin was shown is Workbench's own question (kept in workbench_shown), returned as shown_text once the ask is decided. When an ask carries a workbench_ask_id, its resolution is also queued as an
+Kevin was shown is Workbench's own question (kept in workbench_shown). When an ask carries a workbench_ask_id, its resolution is also queued as an
 resolution for the Workbench sync to post to POST /api/boardroom/asks/{id}/resolve, with the
 Workbench ask's version (workbench_ask_version, default 1) and the approver's Telegram id.
 """
@@ -161,17 +161,16 @@ def get_ask(connection: sqlite3.Connection, ask_id: int) -> dict[str, Any]:
 
 
 def public_view(ask: dict[str, Any]) -> dict[str, Any]:
-    """An ask as the API returns it: Workbench's text stays with Workbench's readers and the approver."""
     shown = {name: value for name, value in ask.items() if name not in PRIVATE_COLUMNS}
     if ask["workbench_ask_id"]:
         shown.update(question="", detail="")
     return shown
 
 
-def read_back(ask: dict[str, Any]) -> dict[str, Any]:
-    """One ask as GET returns it: a decided linked ask carries the text the decision was made on."""
+def read_back(ask: dict[str, Any], reader: str, is_owner: bool) -> dict[str, Any]:
     shown = public_view(ask)
-    if ask["workbench_ask_id"] and ask["status"] != OPEN:
+    may_read_shown_text = is_owner or reader == ask["created_by"]
+    if may_read_shown_text and ask["workbench_ask_id"] and ask["status"] != OPEN:
         shown["shown_text"] = ask["workbench_shown"]
     return shown
 

@@ -727,6 +727,10 @@ class AskThroughTelegramTest(TelegramServerCase):
         self.assertTrue(self.api.called("editMessageText")[-1]["text"].startswith(sent))
         record = self.get(f"/asks/{ask['id']}")[1]
         self.assertEqual((record["question"], record["detail"], record["shown_text"]), ("", "", sent))
+        owner = tokens.mint(self.server.connection, "kevin", [tokens.APPROVE])["token"]
+        self.assertEqual(self.request(f"/asks/{ask['id']}", token=owner)[1]["shown_text"], sent)
+        other = tokens.mint(self.server.connection, "bullpen", [tokens.WRITE, tokens.APPROVE])["token"]
+        self.assertNotIn("Spend $40", json.dumps(self.request(f"/asks/{ask['id']}", token=other)[1]))
         self.assertNotIn("Spend $40", json.dumps(self.get("/asks")[1]))
 
     def test_a_linked_ask_is_held_until_its_question_can_be_shown_whole(self) -> None:
