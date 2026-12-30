@@ -65,6 +65,18 @@ QUESTION_UNITS_LIMIT = 3900
 QUESTION_FIELDS = (("what", "Question"), ("why", "Why"), ("default_action", "If there is no answer"))
 NO_VISIBLE_TEXT = "(no visible text)"
 BLANK_CHARACTERS = "\u115f\u1160\u2800\u3164\uffa0"  # Python calls these printable, but they show as blanks
+EMOJI_SELECTORS = "\ufe0e\ufe0f"
+KEYCAP_BASES = "#*0123456789"
+INVISIBLE_PRINTABLE = (
+    (0x034F, 0x034F),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFFA0, 0xFFA0),
+    (0xE0000, 0xE0FFF),
+)
 LABELS = {asks.APPROVED: "Approved", asks.REJECTED: "Rejected"}
 
 TELEGRAM_SCHEMA = """
@@ -315,13 +327,23 @@ def spaced_text(text: str) -> str:
     )
 
 
+def printable_text(text: str) -> str:
+    return "".join(c for i, c in enumerate(text) if c.isprintable() and not is_invisible(c, text[i - 1 : i]))
+
+
+def is_invisible(c: str, previous: str) -> bool:
+    if c in EMOJI_SELECTORS:
+        return not previous or not (previous in KEYCAP_BASES or unicodedata.category(previous) == "So")
+    return any(first <= ord(c) <= last for first, last in INVISIBLE_PRINTABLE)
+
+
 def visible_text(text: str) -> str:
     """Text on one line: breaks, control and blank characters become single spaces; other unprintables are dropped."""
-    return " ".join("".join(c for c in spaced_text(text) if c.isprintable()).split())
+    return " ".join(printable_text(spaced_text(text)).split())
 
 
 def drops_nothing(*texts: str) -> bool:
-    return all(visible_text(text) and spaced_text(text).isprintable() for text in texts)
+    return all(visible_text(text) and printable_text(spaced_text(text)) == spaced_text(text) for text in texts)
 
 
 def summary_entry(ask: dict[str, Any]) -> asks.Rendering:

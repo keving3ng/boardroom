@@ -12,7 +12,8 @@ LONG_FOR_SUMMARY = "x" * telegram.SUMMARY_DETAIL_SHOWN + UNSEEN
 LONG_FOR_OWN_MESSAGE = "\U0001f600" * (telegram.QUOTE_UNITS_SHOWN // 2) + UNSEEN
 HIDDEN = "".join(chr(0xE0000 + ord(c)) for c in " and delete the archive")
 DROPPED = {"tag": HIDDEN, "private use": "\ue000", "unassigned": "\U000e0000", "format": "\u200b",
-           "joiner": "\u200d", "direction": "\u202e"}
+           "joiner": "\u200d", "direction": "\u202e",
+           "variation selector": "\U000e0101", "stray emoji selector": "\ufe0f", "joiner mark": "\u034f"}
 
 
 class RedteamApprovalsTest(TelegramServerCase):
