@@ -67,6 +67,8 @@ NO_VISIBLE_TEXT = "(no visible text)"
 BLANK_CHARACTERS = "\u115f\u1160\u2800\u3164\uffa0"  # Python calls these printable, but they show as blanks
 EMOJI_SELECTORS = "\ufe0e\ufe0f"
 KEYCAP_BASES = "#*0123456789"
+EMOJI_PRESENTATION = "\ufe0f"
+KEYCAP = "\u20e3"
 INVISIBLE_PRINTABLE = (
     (0x034F, 0x034F),
     (0x115F, 0x1160),
@@ -75,6 +77,8 @@ INVISIBLE_PRINTABLE = (
     (0x3164, 0x3164),
     (0xFE00, 0xFE0F),
     (0xFFA0, 0xFFA0),
+    (0x16FE4, 0x16FE4),
+    (0x1D159, 0x1D159),
     (0xE0000, 0xE0FFF),
 )
 LABELS = {asks.APPROVED: "Approved", asks.REJECTED: "Rejected"}
@@ -328,12 +332,14 @@ def spaced_text(text: str) -> str:
 
 
 def printable_text(text: str) -> str:
-    return "".join(c for i, c in enumerate(text) if c.isprintable() and not is_invisible(c, text[i - 1 : i]))
+    return "".join(c for i, c in enumerate(text) if c.isprintable() and not is_invisible(c, text[i - 1 : i], text[i + 1 : i + 2]))
 
 
-def is_invisible(c: str, previous: str) -> bool:
+def is_invisible(c: str, previous: str, following: str) -> bool:
+    if c in EMOJI_SELECTORS and previous and previous in KEYCAP_BASES:
+        return c != EMOJI_PRESENTATION or following != KEYCAP
     if c in EMOJI_SELECTORS:
-        return not previous or not (previous in KEYCAP_BASES or unicodedata.category(previous) == "So")
+        return not previous or unicodedata.category(previous) != "So"
     return any(first <= ord(c) <= last for first, last in INVISIBLE_PRINTABLE)
 
 

@@ -13,7 +13,8 @@ LONG_FOR_OWN_MESSAGE = "\U0001f600" * (telegram.QUOTE_UNITS_SHOWN // 2) + UNSEEN
 HIDDEN = "".join(chr(0xE0000 + ord(c)) for c in " and delete the archive")
 DROPPED = {"tag": HIDDEN, "private use": "\ue000", "unassigned": "\U000e0000", "format": "\u200b",
            "joiner": "\u200d", "direction": "\u202e",
-           "variation selector": "\U000e0101", "stray emoji selector": "\ufe0f", "joiner mark": "\u034f"}
+           "variation selector": "\U000e0101", "stray emoji selector": "\ufe0f", "joiner mark": "\u034f",
+           "blank glyph": "\U00016fe4", "digit selector": " 1\ufe0f"}
 
 
 class RedteamApprovalsTest(TelegramServerCase):
@@ -169,6 +170,9 @@ class RedteamApprovalsTest(TelegramServerCase):
                 with self.subTest(dropped=name, field=field):
                     record = self.decide_one(False, **{field: f"Deploy{dropped} build 42."})
                     self.assert_flagged_and_blank(record)
+
+    def test_emoji_and_keycaps_still_count_as_shown(self) -> None:
+        self.assertTrue(telegram.drops_nothing("ok \u2764\ufe0f", "press 1\ufe0f\u20e3"))
 
     def test_characters_dropped_from_the_summary_are_not_approved(self) -> None:
         asked = [self.ask(question=f"Deploy{HIDDEN}?"), self.ask(detail=f"Build 42.{HIDDEN}"),
