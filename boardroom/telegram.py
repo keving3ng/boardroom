@@ -173,12 +173,25 @@ def backlog_summary(connection: sqlite3.Connection) -> dict[str, Any] | None:
 
 
 def store_backlog_summary(
-    connection: sqlite3.Connection, ask_ids: list[int], thread_id: int, summary: dict[str, Any]
+    connection: sqlite3.Connection,
+    ask_ids: list[int],
+    thread_id: int,
+    summary: dict[str, Any],
+    renderings: dict[int, asks.Rendering],
 ) -> None:
     """Remember the summary and mark its asks posted in one transaction, so a restart sends neither again."""
     with connection:
         _write_state(connection, BACKLOG_KEY, json.dumps(summary))
         asks.write_posted(connection, ask_ids, summary["chat_id"], thread_id, summary["message_id"])
+        asks.write_shown(connection, renderings)
+
+
+def store_summary_edit(
+    connection: sqlite3.Connection, summary: dict[str, Any], renderings: dict[int, asks.Rendering]
+) -> None:
+    with connection:
+        _write_state(connection, BACKLOG_KEY, json.dumps(summary))
+        asks.write_shown(connection, renderings)
 
 
 def retry_dropped_edit(connection: sqlite3.Connection, summary: dict[str, Any]) -> None:
@@ -216,14 +229,21 @@ def forget_topic(connection: sqlite3.Connection, chat_id: str, name: str) -> Non
         connection.execute("DELETE FROM telegram_topics WHERE chat_id = ? AND name = ?", (chat_id, name))
 
 
-def ask_text(ask: dict[str, Any]) -> str:
+def render_ask(ask: dict[str, Any]) -> asks.Rendering:
     if ask.get("workbench_shown"):
-        return ask["workbench_shown"]
+        return asks.Rendering(ask["workbench_shown"], True)
     parts = [f"Ask #{ask['id']}: {one_line(ask['question'])}"]
+    whole = True
     if ask["detail"]:
-        parts.append(f"Details:\n{quoted(ask['detail'])}")
+        detail = quoted(ask["detail"])
+        whole = detail.whole
+        parts.append(f"Details:\n{detail.text}")
     parts.append(f"From {one_line(ask['created_by'])}")
-    return "\n\n".join(parts)
+    return asks.Rendering("\n\n".join(parts), whole)
+
+
+def ask_text(ask: dict[str, Any]) -> str:
+    return render_ask(ask).text
 
 
 def decided_text(ask: dict[str, Any]) -> str:
@@ -275,13 +295,14 @@ def quote_lines(text: str) -> str:
     return "\n".join(f"> {visible_text(line)}".rstrip() for line in text.splitlines())
 
 
-def quoted(text: str) -> str:
+def quoted(text: str) -> asks.Rendering:
     """Every line of the text behind "> ", so none can pass for the bot's own. A cut is marked outside the quote."""
     block = quote_lines(text)
     units = block.encode("utf-16-le")  # Telegram counts UTF-16 units, two bytes each
     if len(units) <= QUOTE_UNITS_SHOWN * 2:
-        return block
-    return units[:QUOTE_UNITS_SHOWN * 2].decode("utf-16-le", errors="ignore").rstrip() + "\n(cut)"
+        return asks.Rendering(block, True)
+    kept = units[:QUOTE_UNITS_SHOWN * 2].decode("utf-16-le", errors="ignore").rstrip()
+    return asks.Rendering(f"{kept}\n(cut)", False)
 
 
 def one_line(text: str) -> str:
@@ -296,24 +317,34 @@ def visible_text(text: str) -> str:
     return " ".join("".join(c for c in spaced if c.isprintable()).split())
 
 
-def summary_entry(ask: dict[str, Any]) -> str:
+def summary_entry(ask: dict[str, Any]) -> asks.Rendering:
     lines = [f"#{ask['id']}: {one_line(ask['question'])}"]
+    whole = True
     if ask["detail"]:
         detail = one_line(ask["detail"])
-        cut = " (cut)" if len(detail) > SUMMARY_DETAIL_SHOWN else ""
+        whole = len(detail) <= SUMMARY_DETAIL_SHOWN
+        cut = "" if whole else " (cut)"
         lines.append(f"Detail: {detail[:SUMMARY_DETAIL_SHOWN]}{cut}")
     lines.append(f"From {one_line(ask['created_by'])}")
-    return "\n".join(lines)
+    return asks.Rendering("\n".join(lines), whole)
+
+
+def still_open_unlinked(backlog: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [ask for ask in backlog if ask["status"] == asks.OPEN and not ask.get("workbench_ask_id")]
+
+
+def summary_renderings(backlog: list[dict[str, Any]]) -> dict[int, asks.Rendering]:
+    return {ask["id"]: summary_entry(ask) for ask in still_open_unlinked(backlog)[:SUMMARY_ASKS_SHOWN]}
 
 
 def summary_message(backlog: list[dict[str, Any]]) -> dict[str, Any]:
     """Text and buttons of the summary: the counts, then the oldest open asks. Later ones move up as these close."""
-    still_open = [ask for ask in backlog if ask["status"] == asks.OPEN and not ask.get("workbench_ask_id")]
+    still_open = still_open_unlinked(backlog)
     approved = sum(ask["status"] == asks.APPROVED for ask in backlog)
     rejected = sum(ask["status"] == asks.REJECTED for ask in backlog)
     shown = still_open[:SUMMARY_ASKS_SHOWN]
     parts = [f"Asks from before the bot started: {len(still_open)} open, {approved} approved, {rejected} rejected"]
-    parts.extend(summary_entry(ask) for ask in shown)
+    parts.extend(rendering.text for rendering in summary_renderings(backlog).values())
     if len(still_open) > len(shown):
         parts.append(f"{len(still_open) - len(shown)} more will show here as these are decided.")
     message: dict[str, Any] = {"text": "\n\n".join(parts)}
@@ -428,7 +459,7 @@ class Bot:
                 self.locked(asks.mark_post_failed, ask_id, str(error), post_refused(error), self.clock())
             self.report(f"telegram post of the backlog summary failed: {error}")
             return 0
-        self.locked(store_backlog_summary, ask_ids, thread, summary)
+        self.locked(store_backlog_summary, ask_ids, thread, summary, summary_renderings(backlog))
         return len(ask_ids)
 
     def refresh_backlog_summary(self) -> None:
@@ -440,7 +471,8 @@ class Bot:
         summary = self.locked(backlog_summary)
         if summary is None:
             return
-        content = summary_message(self.locked(asks.posted_in, summary["chat_id"], summary["message_id"]))
+        carried = self.locked(asks.posted_in, summary["chat_id"], summary["message_id"])
+        content = summary_message(carried)
         retry = summary.pop("retry", None)
         gave_up = False
         if content["text"] == summary["text"] or (retry is not None and self.clock() < retry["next_at"]):
@@ -458,7 +490,8 @@ class Bot:
                 if not gave_up:
                     self.locked(set_state, BACKLOG_KEY, json.dumps({**summary, "retry": retry}))
                     return
-        self.locked(set_state, BACKLOG_KEY, json.dumps({**summary, "text": content["text"], "gave_up": gave_up}))
+        edited = {**summary, "text": content["text"], "gave_up": gave_up}
+        self.locked(store_summary_edit, edited, {} if gave_up else summary_renderings(carried))
 
     def update_outdated_messages(self) -> None:
         """Show a web decision on the ask's own message. An outage is retried next round; a refusal is not.
@@ -500,15 +533,17 @@ class Bot:
                 except Unshowable as reason:
                     self.hold(ask, str(reason))
                     continue
+            rendering = render_ask({**ask, "workbench_shown": shown})
             try:
                 thread = self.topic(ask["topic"])
                 message = self.api.call("sendMessage", {
                     "chat_id": self.chat_id,
                     "message_thread_id": thread,
-                    "text": shown or ask_text(ask),
+                    "text": rendering.text,
                     "reply_markup": buttons(ask["id"]),
                 })
-                self.locked(asks.mark_posted, ask["id"], self.chat_id, thread, int(message["message_id"]), shown)
+                self.locked(
+                    asks.mark_posted, ask["id"], self.chat_id, thread, int(message["message_id"]), shown, rendering)
                 posted += 1
             except (TelegramError, KeyError, TypeError, ValueError) as error:
                 if TOPIC_GONE in str(error):

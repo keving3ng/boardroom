@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, NamedTuple
 
 from boardroom import sync
 from boardroom.store import MAX_INTEGER, InvalidInput
@@ -28,7 +28,11 @@ REJECTED = "rejected"
 ACTIONS = {"approve": APPROVED, "reject": REJECTED}
 VIA_TELEGRAM = "telegram"
 VIA_WEB = "web"
-PRIVATE_COLUMNS = ("workbench_shown", "message_outdated")
+PRIVATE_COLUMNS = ("workbench_shown", "message_outdated", "telegram_shown", "telegram_shown_whole")
+NOT_SHOWN_IN_FULL = (
+    "Part of this ask was cut or is not known to have been shown to Kevin. The status covers only shown_text "
+    "(null: nothing is known to have been shown) and is no approval of anything else."
+)
 STATUSES = (OPEN, APPROVED, REJECTED)
 MAX_POST_REFUSALS = 5
 REFUSED_POST_RETRY_SECONDS = 3600
@@ -59,7 +63,9 @@ CREATE TABLE IF NOT EXISTS asks (
     resolved_by TEXT,
     resolved_telegram_id TEXT,
     workbench_shown TEXT,
-    message_outdated INTEGER NOT NULL DEFAULT 0
+    message_outdated INTEGER NOT NULL DEFAULT 0,
+    telegram_shown TEXT,
+    telegram_shown_whole INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS asks_unposted ON asks (posted_at, id);
 CREATE TABLE IF NOT EXISTS ask_presses (
@@ -76,6 +82,11 @@ CREATE TABLE IF NOT EXISTS ask_presses (
 
 class UnknownAsk(LookupError):
     pass
+
+
+class Rendering(NamedTuple):
+    text: str
+    whole: bool
 
 
 def utc_now() -> str:
@@ -95,6 +106,10 @@ def ensure_ask_schema(connection: sqlite3.Connection) -> None:
         connection.execute("ALTER TABLE asks ADD COLUMN post_refusals INTEGER NOT NULL DEFAULT 0")
     if "post_failed_at" not in columns:
         connection.execute("ALTER TABLE asks ADD COLUMN post_failed_at REAL")
+    if "telegram_shown" not in columns:
+        connection.execute("ALTER TABLE asks ADD COLUMN telegram_shown TEXT")
+    if "telegram_shown_whole" not in columns:
+        connection.execute("ALTER TABLE asks ADD COLUMN telegram_shown_whole INTEGER NOT NULL DEFAULT 0")
     if "via" not in {row[1] for row in connection.execute("PRAGMA table_info(ask_presses)")}:
         connection.execute("ALTER TABLE ask_presses ADD COLUMN via TEXT NOT NULL DEFAULT 'telegram'")
     connection.commit()
@@ -164,6 +179,8 @@ def public_view(ask: dict[str, Any]) -> dict[str, Any]:
     shown = {name: value for name, value in ask.items() if name not in PRIVATE_COLUMNS}
     if ask["workbench_ask_id"]:
         shown.update(question="", detail="")
+    elif ask["status"] != OPEN and not ask["telegram_shown_whole"]:
+        shown.update(question="", detail="", shown_text=ask["telegram_shown"], not_shown_in_full=NOT_SHOWN_IN_FULL)
     return shown
 
 
@@ -225,10 +242,19 @@ def mark_posted(
     thread_id: int,
     message_id: int,
     workbench_shown: str | None = None,
+    rendering: Rendering | None = None,
 ) -> None:
     with connection:
         write_posted(connection, [ask_id], chat_id, thread_id, message_id)
+        write_shown(connection, {ask_id: rendering} if rendering else {})
         connection.execute("UPDATE asks SET workbench_shown = ? WHERE id = ?", (workbench_shown, ask_id))
+
+
+def write_shown(connection: sqlite3.Connection, renderings: dict[int, Rendering]) -> None:
+    connection.executemany(
+        "UPDATE asks SET telegram_shown = ?, telegram_shown_whole = ? WHERE id = ? AND status = ?",
+        [(rendering.text, int(rendering.whole), ask_id, OPEN) for ask_id, rendering in renderings.items()],
+    )
 
 
 def outdated_messages(connection: sqlite3.Connection) -> list[dict[str, Any]]:
