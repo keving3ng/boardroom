@@ -26,9 +26,16 @@ OPEN = "open"
 APPROVED = "approved"
 REJECTED = "rejected"
 ACTIONS = {"approve": APPROVED, "reject": REJECTED}
+QUEUED = "queued"
+RETRYING = "retrying"
+RESEND_PENDING = "resend_pending"
+REFUSED = "refused"
+HELD_BACK = "held_back"
+DELIVERED = "delivered"
 VIA_TELEGRAM = "telegram"
 VIA_WEB = "web"
-PRIVATE_COLUMNS = ("workbench_shown", "message_outdated", "telegram_shown", "telegram_shown_whole", "telegram_topic_shown")
+PRIVATE_COLUMNS = ("workbench_shown", "message_outdated", "telegram_shown", "telegram_shown_whole", "telegram_topic_shown",
+                   "delivery_shown")
 NOT_SHOWN_IN_FULL = (
     "Part of this ask was cut or is not known to have been shown to Kevin. The status covers only shown_text "
     "(null: nothing is known to have been shown) and is no approval of anything else."
@@ -66,7 +73,8 @@ CREATE TABLE IF NOT EXISTS asks (
     message_outdated INTEGER NOT NULL DEFAULT 0,
     telegram_shown TEXT,
     telegram_shown_whole INTEGER NOT NULL DEFAULT 0,
-    telegram_topic_shown INTEGER NOT NULL DEFAULT 0
+    telegram_topic_shown INTEGER NOT NULL DEFAULT 0,
+    delivery_shown TEXT
 );
 CREATE INDEX IF NOT EXISTS asks_unposted ON asks (posted_at, id);
 CREATE TABLE IF NOT EXISTS ask_presses (
@@ -114,6 +122,8 @@ def ensure_ask_schema(connection: sqlite3.Connection) -> None:
         connection.execute("ALTER TABLE asks ADD COLUMN telegram_shown_whole INTEGER NOT NULL DEFAULT 0")
     if "telegram_topic_shown" not in columns:
         connection.execute("ALTER TABLE asks ADD COLUMN telegram_topic_shown INTEGER NOT NULL DEFAULT 0")
+    if "delivery_shown" not in columns:
+        connection.execute("ALTER TABLE asks ADD COLUMN delivery_shown TEXT")
     if "via" not in {row[1] for row in connection.execute("PRAGMA table_info(ask_presses)")}:
         connection.execute("ALTER TABLE ask_presses ADD COLUMN via TEXT NOT NULL DEFAULT 'telegram'")
     connection.commit()
@@ -175,8 +185,25 @@ def get_ask(connection: sqlite3.Connection, ask_id: int) -> dict[str, Any]:
             (ask_id,),
         )
     ]
-    ask["delivery"] = sync.refused_resolution(connection, ask_id)
+    ask["delivery"] = sync.refused_resolution(connection, ask_id) or sync.pending_resolution(connection, ask_id)
+    ask["answer_delivered_at"] = sync.delivered_at(connection, ask_id)
     return ask
+
+
+def delivery_state(ask: dict[str, Any]) -> str | None:
+    """How far the answer to a decided linked ask got on its way to Workbench; None when there is none to deliver."""
+    if not ask["workbench_ask_id"] or ask["status"] == OPEN:
+        return None
+    if ask["answer_delivered_at"]:
+        return DELIVERED
+    problem = ask["delivery"]
+    if problem is None or (problem["state"] == "pending" and problem["error"] is None):
+        return QUEUED
+    if problem["state"] == "pending":
+        return RETRYING
+    if problem["state"] == "resend_pending":
+        return RESEND_PENDING
+    return HELD_BACK if problem["error"] == sync.CONTRADICTED_ERROR else REFUSED
 
 
 def public_view(ask: dict[str, Any]) -> dict[str, Any]:
@@ -272,16 +299,26 @@ def write_shown(connection: sqlite3.Connection, renderings: dict[int, Rendering]
 
 
 def outdated_messages(connection: sqlite3.Connection) -> list[dict[str, Any]]:
-    """Decided asks whose Telegram message does not say so yet. One never posted has no message to edit."""
+    """Decided asks whose Telegram message lacks the decision or how far its answer got. One never posted has none."""
     rows = connection.execute(
-        "SELECT * FROM asks WHERE message_outdated = 1 AND message_id IS NOT NULL ORDER BY id"
+        "SELECT id FROM asks WHERE message_id IS NOT NULL AND status != ? AND (message_outdated = 1 "
+        "OR (workbench_ask_id IS NOT NULL AND delivery_shown IS NOT ?)) ORDER BY id",
+        (OPEN, DELIVERED),
     ).fetchall()
-    return [dict(row) for row in rows]
+    decided = [get_ask(connection, row[0]) for row in rows]
+    return [ask for ask in decided if ask["message_outdated"] or delivery_state(ask) != ask["delivery_shown"]]
 
 
-def mark_message_current(connection: sqlite3.Connection, ask_id: int) -> None:
+def mark_message_outdated(connection: sqlite3.Connection, ask_id: int) -> None:
+    """The caller owns the transaction."""
+    connection.execute("UPDATE asks SET message_outdated = 1 WHERE id = ?", (ask_id,))
+
+
+def mark_message_current(connection: sqlite3.Connection, ask: dict[str, Any]) -> None:
+    """Its message now shows this reading of the ask; a delivery change since then is still to be shown."""
     with connection:
-        connection.execute("UPDATE asks SET message_outdated = 0 WHERE id = ?", (ask_id,))
+        connection.execute("UPDATE asks SET message_outdated = 0, delivery_shown = ? WHERE id = ?",
+                           (delivery_state(ask), ask["id"]))
 
 
 def mark_held(connection: sqlite3.Connection, ask_id: int, reason: str) -> None:
@@ -350,7 +387,7 @@ def decide_from_web(
     shown = not ask["workbench_ask_id"] or (ask["workbench_shown"] is not None and approver_id is not None)
     result = decide(connection, ask, action, approver_id, approver_name, shown, VIA_WEB)
     if result["outcome"] != "not_shown":
-        connection.execute("UPDATE asks SET message_outdated = 1 WHERE id = ?", (ask_id,))
+        mark_message_outdated(connection, ask_id)
     return result
 
 

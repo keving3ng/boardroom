@@ -32,6 +32,7 @@ CLIENT_ERROR_STATUSES = range(400, 500)
 RETRYABLE_CLIENT_STATUSES = (401, 408, 429)
 RESENDABLE_STATUSES = (404, 409)
 SEND_LEASE = timedelta(minutes=5)
+LONG_UNSENT = timedelta(minutes=30)
 OUTBOX_ADDED_COLUMNS = ("failed_at", "first_refused_at", "resent_at", "contradicted_at", "sending_at")
 
 SYNC_SCHEMA = """
@@ -184,6 +185,44 @@ def refused_resolution(connection: sqlite3.Connection, boardroom_ask_id: int) ->
     error, failed_at, first_refused_at = row
     state = "refused" if failed_at else "resend_pending"
     return {"state": state, "error": error, "refused_at": first_refused_at or failed_at}
+
+
+def pending_resolution(connection: sqlite3.Connection, boardroom_ask_id: int) -> dict[str, Any] | None:
+    """An answer still being retried: a send failed without a refusal, or it has waited past LONG_UNSENT."""
+    row = connection.execute(
+        "SELECT last_error, attempts, created_at FROM workbench_outbox WHERE kind = ? AND sent_at IS NULL "
+        "AND failed_at IS NULL AND first_refused_at IS NULL AND (last_error IS NOT NULL OR created_at <= ?) "
+        "AND json_extract(payload, '$.boardroom_ask_id') = ?",
+        (ASK_RESOLVED, utc_text(datetime.now(timezone.utc) - LONG_UNSENT), boardroom_ask_id),
+    ).fetchone()
+    if row is None:
+        return None
+    error, attempts, queued_at = row
+    return {"state": "pending", "error": error, "attempts": attempts, "queued_at": queued_at}
+
+
+def delivered_at(connection: sqlite3.Connection, boardroom_ask_id: int) -> str | None:
+    row = connection.execute(
+        "SELECT sent_at FROM workbench_outbox WHERE kind = ? AND sent_at IS NOT NULL "
+        "AND json_extract(payload, '$.boardroom_ask_id') = ?",
+        (ASK_RESOLVED, boardroom_ask_id),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def undelivered_resolutions(connection: sqlite3.Connection, now: datetime) -> list[dict[str, Any]]:
+    """Answers that will never be sent, or are unsent past LONG_UNSENT, unless a later answer to that ask got through."""
+    rows = connection.execute(
+        "SELECT id, json_extract(payload, '$.ask_id') AS ask_id, json_extract(payload, '$.outcome') AS outcome, "
+        "failed_at IS NOT NULL AS refused, last_error AS error, created_at AS queued_at FROM workbench_outbox AS unsent "
+        "WHERE kind = ? AND sent_at IS NULL AND (failed_at IS NOT NULL OR created_at <= ?) AND NOT EXISTS ("
+        "SELECT 1 FROM workbench_outbox AS later WHERE later.kind = unsent.kind AND later.id > unsent.id "
+        "AND later.sent_at IS NOT NULL "
+        "AND json_extract(later.payload, '$.ask_id') = json_extract(unsent.payload, '$.ask_id') "
+        "AND json_extract(later.payload, '$.version') IS json_extract(unsent.payload, '$.version')) ORDER BY id",
+        (ASK_RESOLVED, utc_text(now - LONG_UNSENT)),
+    ).fetchall()
+    return [dict(row) for row in rows]
 
 
 def list_records(connection: sqlite3.Connection, resource: str, limit: int) -> list[dict[str, Any]]:

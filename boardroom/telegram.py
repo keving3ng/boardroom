@@ -81,6 +81,17 @@ INVISIBLE_PRINTABLE = (
     (0x1D159, 0x1D159),
     (0xE0000, 0xE0FFF),
 )
+# With the longest Workbench question and the decision line, each of these stays under Telegram's limit.
+DELIVERY_LINES = {
+    asks.QUEUED: "Not delivered to Workbench yet.",
+    asks.RETRYING: "Not delivered to Workbench yet: the last try failed. Boardroom keeps trying.",
+    asks.RESEND_PENDING: "Not delivered: Workbench refused this answer. Boardroom may send it once more.",
+    asks.REFUSED: "Not delivered: Workbench refused this answer.",
+    asks.HELD_BACK: "Not delivered: the other button was pressed later, so it was not sent.",
+    asks.DELIVERED: "Delivered to Workbench.",
+}
+SETTLED_DELIVERIES = (asks.REFUSED, asks.HELD_BACK, asks.DELIVERED)
+DELIVERY_SHOWN_ELSEWHERE = "Not known here if it reached Workbench: see the newer message for this ask."
 LABELS = {asks.APPROVED: "Approved", asks.REJECTED: "Rejected"}
 
 TELEGRAM_SCHEMA = """
@@ -262,8 +273,14 @@ def ask_text(ask: dict[str, Any]) -> str:
     return render_ask(ask).text
 
 
-def decided_text(ask: dict[str, Any]) -> str:
-    return f"{ask_text(ask)}\n\n{LABELS[ask['status']]} by {ask['resolved_by']} at {ask['resolved_at']}"
+def decided_text(ask: dict[str, Any], on_its_own_message: bool = True) -> str:
+    """Any other message is never edited again, so it must not promise an update on an answer still on its way."""
+    text = f"{ask_text(ask)}\n\n{LABELS[ask['status']]} by {ask['resolved_by']} at {ask['resolved_at']}"
+    state = asks.delivery_state(ask)
+    if state is None:
+        return text
+    settled = on_its_own_message or state in SETTLED_DELIVERIES
+    return f"{text}\n{DELIVERY_LINES[state] if settled else DELIVERY_SHOWN_ELSEWHERE}"
 
 
 def button_row(ask_id: int, suffix: str = "") -> list[dict[str, str]]:
@@ -531,7 +548,9 @@ class Bot:
         self.locked(store_summary_edit, edited, {} if gave_up else summary_renderings(carried))
 
     def update_outdated_messages(self) -> None:
-        """Show a web decision on the ask's own message. An outage is retried next round; a refusal is not.
+        """Show a web decision, and how far an answer got to Workbench, on the ask's own message.
+
+        An edit is retried next round after an outage, but not after a refusal.
 
         The summary carries many asks, so it is never edited here: refresh_backlog_summary does that.
         """
@@ -548,7 +567,7 @@ class Bot:
                         self.report(f"telegram edit of decided ask {ask['id']} failed: {error}")
                         if error.status not in REFUSED_STATUSES:
                             continue
-            self.locked(asks.mark_message_current, ask["id"])
+            self.locked(asks.mark_message_current, ask)
 
     def post_new_asks(self) -> int:
         posted = 0
@@ -617,6 +636,8 @@ class Bot:
                     self.report(f"telegram {error}")
             handled += 1
         self.locked(set_state, "last_poll_at", asks.utc_now())
+        if handled:
+            self.update_outdated_messages()
         return handled
 
     def handle_update(self, connection: sqlite3.Connection, update: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
@@ -654,16 +675,23 @@ class Bot:
             return [("answerCallbackQuery", {**answer, "text": text, "show_alert": True})]
         label = LABELS[ask["status"]]
         text = f"Already {label.lower()}." if result["outcome"] == "already_resolved" else f"{label}."
+        state = asks.delivery_state(ask)
+        if state is not None:
+            text = f"{text} {DELIVERY_LINES[state]}"
         answered = ("answerCallbackQuery", {**answer, "text": text})
         summary = backlog_summary(connection)
         if summary is not None and message.get("message_id") == summary["message_id"]:
             if summary.get("gave_up"):
                 retry_dropped_edit(connection, summary)
             return [answered]  # the next round edits the summary; it must not become this one ask
+        own = (ask["chat_id"], ask["message_id"])
+        if state is not None and (self.chat_id, pressed or ask["message_id"]) == own:
+            asks.mark_message_outdated(connection, ask_id)
+            return [answered]  # poll edits it next, and records which delivery state it shows
         edit = {
             "chat_id": self.chat_id,
-            "message_id": message.get("message_id") or ask["message_id"],
-            "text": decided_text(ask),
+            "message_id": pressed or ask["message_id"],
+            "text": decided_text(ask, on_its_own_message=False),
         }
         return [answered, ("editMessageText", edit)]
 

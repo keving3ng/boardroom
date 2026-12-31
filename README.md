@@ -18,7 +18,7 @@ Every route except the health checks, the `/okr` and `/models` page shells and `
 - `GET /workbench/{resource}?limit=N` for `tasks`, `usage`, `task_events`, `run_metrics`, `mcp_calls`, `auth_daily`: synced Workbench records, newest first (default 100, at most 1000).
 - `GET /collectors/status`: each OKR collector job's heartbeat, whether it is overdue, its series and open alerts.
 - `GET /metrics`, `GET /metrics/{metric}`: the daily series the collectors write, with the counts and rule behind each value.
-- `GET /alerts?open=1`: missed-run alerts, and asks Telegram keeps refusing.
+- `GET /alerts?open=1`: missed-run alerts, asks Telegram keeps refusing, and answers Workbench refused or has not received.
 - `POST /process/audit-findings` with Bullpen's `/api/audit-findings` view (`{"findings": [...]}`): stores finding ids, states, dates and evidence ids (never titles); posting it again changes nothing. `GET /process/baselines`: each process-review series' 30-day baseline, trend and whether a target can be proposed yet. See [docs/process-okrs.md](docs/process-okrs.md).
 - `POST /restarts` with `service`, `started_at`, `start_event`, optional `ready_at` and `end_event`: a runner or controller restart, for the time-to-recover OKR.
 - `POST /asks` with `question`, optional `detail`, `topic` (default `Boardroom`) and `workbench_ask_id` (with `workbench_ask_version`, default 1); `GET /asks?status=open`, `GET /asks/{id}`: Ask records. The Boardroom Telegram bot posts each ask into its Boardroom topic with Approve and Reject buttons; only the approver's Telegram id can decide there. See [docs/telegram-asks.md](docs/telegram-asks.md).

@@ -523,7 +523,7 @@ def webhook_notifier(environ: dict[str, str]) -> Callable[[dict[str, Any]], None
 
 
 class CollectorScheduler:
-    """Runs due jobs on one daemon thread and checks for missed runs on another."""
+    """Runs due jobs on one daemon thread; another checks for missed runs and runs the other alert checks."""
 
     def __init__(
         self,
@@ -533,6 +533,7 @@ class CollectorScheduler:
         notify: Callable[[dict[str, Any]], None],
         tick: float = WATCH_EVERY_SECONDS,
         clock: Callable[[], datetime] | None = None,
+        other_checks: tuple[Callable[[sqlite3.Connection, datetime], list[dict[str, Any]]], ...] = (),
     ) -> None:
         self.connection = connection
         self.lock = lock
@@ -540,6 +541,7 @@ class CollectorScheduler:
         self.notify = notify
         self.tick = tick
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.checks = (self._missed_runs, *other_checks)
         self._stop = threading.Event()
         with lock:
             register(connection, jobs, self.clock())
@@ -573,13 +575,17 @@ class CollectorScheduler:
         while not self._stop.wait(self.tick):
             self.check()
 
+    def _missed_runs(self, connection: sqlite3.Connection, now: datetime) -> list[dict[str, Any]]:
+        return check_missed(connection, now, {job.name for job in self.jobs})
+
     def check(self) -> list[dict[str, Any]]:
-        try:
-            with self.lock:
-                raised = check_missed(self.connection, self.clock(), {job.name for job in self.jobs})
-        except Exception as error:
-            print(f"collector watch failed: {type(error).__name__}", file=sys.stderr)
-            return []
+        raised: list[dict[str, Any]] = []
+        for check in self.checks:
+            try:
+                with self.lock:
+                    raised.extend(check(self.connection, self.clock()))
+            except Exception as error:
+                print(f"collector watch failed: {type(error).__name__}", file=sys.stderr)
         for alert in raised:
             self.notify(alert)
         return raised

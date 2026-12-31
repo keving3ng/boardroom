@@ -12,7 +12,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
-from boardroom import asks, charts, collectors, model_settings, process_review, stats_origin, store, sync, telegram, tokens, workbench
+from boardroom import answer_alerts, asks, charts, collectors, model_settings, process_review, stats_origin, store, sync, telegram, tokens, workbench
 
 DATABASE_ENV = store.DATABASE_ENV
 PORT_ENV = "BOARDROOM_PORT"
@@ -325,7 +325,8 @@ def build_server(database: str, port: int, environ: dict[str, str] | None = None
         scheduler = sync.SyncScheduler(connection, client, interval, lock, report_sync_error)
     jobs = collectors.jobs_from_environment(environ, workbench_on=client is not None)
     notify = collectors.webhook_notifier(environ)
-    collector_scheduler = collectors.CollectorScheduler(connection, lock, jobs, notify)
+    collector_scheduler = collectors.CollectorScheduler(
+        connection, lock, jobs, notify, other_checks=(answer_alerts.check_answers,))
     bot = telegram.bot_from_environment(environ, connection, lock, client, notify)
     server = BoardroomServer(("0.0.0.0", port), make_handler(connection, lock, bot))
     server.connection = connection
