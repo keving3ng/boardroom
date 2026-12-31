@@ -120,6 +120,15 @@ def _row(day: str, metric: str, value: float | None, detail: dict[str, Any]) -> 
     return {"day": day, "metric": metric, "value": None if value is None else round(value, 1), "detail": detail}
 
 
+class PartialRun(Exception):
+    """A collector computed its rows but one input failed: store the rows, then record the run as failed."""
+
+    def __init__(self, rows: list[dict[str, Any]], cause: Exception) -> None:
+        super().__init__(str(cause))
+        self.rows = rows
+        self.cause = cause
+
+
 def _traced(row: dict[str, Any], sources: list[str], visible: set[str]) -> dict[str, Any]:
     return {**row, "sources": sorted(sources), "visible": visible}
 

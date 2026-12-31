@@ -3,6 +3,7 @@
 import json
 import threading
 import unittest
+import urllib.error
 from datetime import datetime, timezone
 
 from boardroom import collectors, process_review as pr, store, sync, tokens
@@ -200,6 +201,59 @@ class BaselineRulesTest(unittest.TestCase):
         rows = pr.missing_input_rows(DAYS)
         self.assertEqual({row["metric"] for row in rows}, {pr.UNAUTHORIZED_ACTIONS, pr.RELEASE_DELAYS})
         self.assertTrue(all(row["value"] is None and row["detail"]["needs"] for row in rows))
+
+
+class FailedFetchTest(unittest.TestCase):
+    def setUp(self):
+        self.db = open_db()
+        pr.ingest_findings(self.db, {"findings": [OVERLAP]}, "bullpen", NOW)
+        collectors.register(self.db, [collectors.process_review_job(None, 3600)], NOW)
+        with self.db:
+            self.db.execute("INSERT INTO service_restarts VALUES ('world', '2026-12-23T01:00:00+00:00', 'restart', "
+                            "'2026-12-23T01:01:00+00:00', 'health check 200', 'test')")
+
+    def run_with(self, pull):
+        return collectors.run_job(self.db, threading.Lock(), collectors.process_review_job(None, 3600, pull),
+                                  lambda: NOW)
+
+    def values(self, metric):
+        return {row["day"]: row for row in collectors.list_metric_values(self.db, metric)}
+
+    def baseline(self, metric):
+        return next(e for e in pr.baselines(self.db, {}, NOW)["series"] if e["metric"] == metric)
+
+    def assert_stored_and_marked(self, result, error_type):
+        self.assertEqual(result["status"], "failed")
+        self.assertIn(error_type, result["error"])
+        job = collectors.collector_status(self.db, NOW)["jobs"][0]
+        self.assertEqual((job["last_status"], job["last_success_at"]), ("failed", None))
+        self.assertIn(error_type, job["last_error"])
+        stored = self.db.execute("SELECT COUNT(*) FROM metric_values").fetchone()[0]
+        self.assertEqual(stored, len(pr.METRICS) * pr.WINDOW_DAYS)
+        self.assertEqual(self.db.execute("SELECT rows FROM collector_runs").fetchone()[0], stored)
+        self.assertEqual(self.values(pr.WORLD_RECOVERY)["2026-12-23"]["value"], 100.0)
+        for metric in pr.METRICS:
+            marked = metric in pr.FINDING_METRICS
+            self.assertEqual(pr.NOT_REFRESHED in self.values(metric)["2026-12-23"]["detail"], marked, metric)
+            self.assertEqual(pr.NOT_REFRESHED in self.baseline(metric), marked, metric)
+        self.assertIn(error_type, self.baseline(pr.OPEN_FINDINGS)[pr.NOT_REFRESHED])
+
+    def test_a_failed_fetch_stores_the_other_rows_and_shows_the_failure(self):
+        def unreachable():
+            raise urllib.error.URLError("Connection refused")
+
+        self.assert_stored_and_marked(self.run_with(unreachable), "URLError")
+
+    def test_an_unreadable_view_is_a_failed_fetch(self):
+        self.assert_stored_and_marked(self.run_with(lambda: {"error": "nope"}), "InvalidInput")
+
+    def test_a_successful_fetch_clears_the_marking(self):
+        self.run_with(lambda: (_ for _ in ()).throw(TimeoutError()))
+        self.assertEqual(self.run_with(lambda: {"findings": [OVERLAP, REOPENED]})["status"], "ok")
+        self.assertNotIn(pr.NOT_REFRESHED, self.values(pr.OPEN_FINDINGS)["2026-12-23"]["detail"])
+        self.assertNotIn(pr.NOT_REFRESHED, self.baseline(pr.OPEN_FINDINGS))
+        self.assertEqual(self.baseline(pr.OPEN_FINDINGS)["latest"], 1)
+        self.assertEqual(collectors.collector_status(self.db, NOW)["jobs"][0]["last_error"], None)
 
 
 class ProcessRoutesTest(ServerCase):

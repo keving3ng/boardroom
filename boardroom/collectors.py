@@ -194,16 +194,23 @@ def run_job(
             "UPDATE collector_jobs SET last_started_at = ?, last_status = 'running' WHERE job = ?",
             (iso(started), job.name),
         )
+    count = 0
     try:
-        rows = job.collect(started, read)
+        partial = None
+        try:
+            rows = job.collect(started, read)
+        except okr_rules.PartialRun as error:
+            rows, partial = error.rows, error.cause
         with lock:
             count = write_rows(connection, job.name, rows, started)
+        if partial is not None:
+            raise partial
     except Exception as error:
         message = f"{type(error).__name__}: {error}"[:ERROR_LIMIT]
         finished = iso(clock())
         with lock, connection:
-            connection.execute("UPDATE collector_runs SET finished_at = ?, status = 'failed', error = ? WHERE id = ?",
-                               (finished, message, run_id))
+            connection.execute("UPDATE collector_runs SET finished_at = ?, status = 'failed', rows = ?, error = ? "
+                               "WHERE id = ?", (finished, count, message, run_id))
             connection.execute(
                 "UPDATE collector_jobs SET last_finished_at = ?, last_status = 'failed', last_error = ? WHERE job = ?",
                 (finished, message, job.name),

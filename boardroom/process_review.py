@@ -30,6 +30,7 @@ TARGET_AFTER_KNOWN_DAYS = 14
 FINDINGS_TRACKED_SINCE = "2026-12-22"
 BULLPEN_VIEW_LIMIT = 100
 MAX_FINDINGS = 1000
+NOT_REFRESHED = "not_refreshed"
 BULLPEN_URL_ENV = "BOARDROOM_BULLPEN_URL"
 BULLPEN_TOKEN_FILE_ENV = "BOARDROOM_BULLPEN_TOKEN_FILE"
 FINDINGS_PATH = "/api/audit-findings"
@@ -529,10 +530,18 @@ def missing_input_rows(days: list[str]) -> list[dict[str, Any]]:
 
 def collect(now: datetime, read: Any, human: str | None, feed: Any, synced: Any,
             pull: Any = None) -> list[dict[str, Any]]:
-    """The process_review job: pull Bullpen's findings when configured, then re-state the 30-day window."""
+    """The process_review job: pull Bullpen's findings when configured, then re-state the 30-day window.
+
+    A failed pull does not stop the run: every series is computed from stored data, the finding rows are marked not
+    refreshed, and PartialRun carries the rows and the failure so the run is recorded as failed.
+    """
+    failure = None
     if pull is not None:
-        view = pull()
-        read(lambda db: ingest_findings(db, view, "collector:" + JOB, now))
+        try:
+            view = pull()
+            read(lambda db: ingest_findings(db, view, "collector:" + JOB, now))
+        except Exception as error:
+            failure = error
     days = okr_rules.window_days(now, WINDOW_DAYS)
     findings = read(load_findings)
     tasks = read(lambda db: feed(db, "tasks"))
@@ -542,9 +551,18 @@ def collect(now: datetime, read: Any, human: str | None, feed: Any, synced: Any,
     since = (now - timedelta(days=WINDOW_DAYS + 1)).isoformat()
     restarts = read(lambda db: [dict(row) for row in db.execute(
         "SELECT * FROM service_restarts WHERE started_at >= ?", (since,))])
-    return (finding_rows(findings, days) + retry_rows(events, human, through, days)
-            + duplicate_infra_rows(tasks, through, days) + usage_coverage_rows(events, usage, human, through, days)
-            + world_recovery_rows(restarts, days) + missing_input_rows(days))
+    found = finding_rows(findings, days)
+    if failure is not None:
+        # The type only: an error's text can quote what was sent or received, and row details are widely readable.
+        reason = f"Bullpen findings fetch failed ({type(failure).__name__})"
+        for row in found:
+            row["detail"][NOT_REFRESHED] = reason
+    rows = (found + retry_rows(events, human, through, days) + duplicate_infra_rows(tasks, through, days)
+            + usage_coverage_rows(events, usage, human, through, days) + world_recovery_rows(restarts, days)
+            + missing_input_rows(days))
+    if failure is not None:
+        raise okr_rules.PartialRun(rows, failure)
+    return rows
 
 
 def baselines(connection: sqlite3.Connection, labels: dict[str, tuple[str, str, str]],
@@ -564,6 +582,9 @@ def baselines(connection: sqlite3.Connection, labels: dict[str, tuple[str, str, 
                  "baseline_median": round(statistics.median(known), 2) if known else None,
                  "latest": known[-1] if known else None,
                  "trend": [{"day": row["day"], "value": row["value"]} for row in rows]}
+        reason = json.loads(rows[-1]["detail"]).get(NOT_REFRESHED) if rows else None
+        if reason:
+            entry[NOT_REFRESHED] = reason
         if metric in MISSING_INPUTS:
             entry["missing_input"] = MISSING_INPUTS[metric]
         if len(known) >= TARGET_AFTER_KNOWN_DAYS:
