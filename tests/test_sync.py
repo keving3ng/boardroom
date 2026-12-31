@@ -55,6 +55,7 @@ class FakeWorkbench:
         self.resolve_status: int | None = None
         self.open_asks: list[dict[str, Any]] = []
         self.open_asks_status = 200
+        self.feed_status = 200
         self.lock = threading.Lock()
         fake = self
 
@@ -67,6 +68,9 @@ class FakeWorkbench:
                     return
                 if parsed.path != "/api/boardroom/sync":
                     self.reply(404, {"error": "Not found"})
+                    return
+                if fake.feed_status != 200:
+                    self.reply(fake.feed_status, {"error": "not accepted"})
                     return
                 query = dict(urllib.parse.parse_qsl(parsed.query))
                 try:

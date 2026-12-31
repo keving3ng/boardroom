@@ -72,3 +72,7 @@ A decision in Boardroom is not yet an answer in Workbench. For a decided ask wit
 - Workbench requests run without holding the database lock, so a slow Workbench never stalls the Boardroom API; the lock is taken only to read a cursor and to store a page.
 - A decision made in Telegram or on `POST /asks/{ask_id}/resolve` queues a resolution when the ask has a `workbench_ask_id`, which happens only after the message showed Workbench's own question (see [telegram-asks.md](telegram-asks.md)).
 - `GET /sync/status` shows the feed cursor, the last run and how many events are waiting to be sent. `GET /workbench/{resource}` lists synced records. Both need a Boardroom token.
+
+## When the sync stops working
+
+A sync with no successful run for two intervals gets one open `sync_down` alert with the last error (BOARDROOM-30), for example when Workbench answers 401 to every sync. Thirty seconds of grace let the second run finish first. A sync that never succeeded counts from its first run. The same minute-by-minute watchdog checks it; the alert is resolved at the first check after a successful run, or when the sync is turned off.

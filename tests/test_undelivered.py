@@ -20,6 +20,9 @@ class UndeliveredAnswerTest(TelegramServerCase):
         self.server.collector_scheduler.notify = self.alerts.append
         self.server.collector_scheduler.clock = lambda: self.now
         self.bot.report = lambda line: None
+        poll_time = mock.patch.object(asks, "utc_now", lambda: sync.utc_text(self.now))
+        poll_time.start()
+        self.addCleanup(poll_time.stop)
         self.client = self.bot.source
         self.bot.run_once(0)
 

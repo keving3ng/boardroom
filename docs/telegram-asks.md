@@ -48,3 +48,7 @@ The bot is off unless it has a token: `BOARDROOM_TELEGRAM_TOKEN_FILE`, or else `
 2. Add the bot to the forum group as an admin with the **Manage topics** right (it creates its own topics), and turn on topics in the group if they are off.
 3. Supply the token (`TELEGRAM_BOT_TOKEN`, or a mounted file named by `BOARDROOM_TELEGRAM_TOKEN_FILE`) and set `BOARDROOM_TELEGRAM_CHAT_ID` and `BOARDROOM_TELEGRAM_APPROVER_ID` in the container.
 4. Do not set a webhook on this bot: Boardroom uses `getUpdates`, which Telegram refuses while a webhook is set.
+
+## When the bot stops working
+
+A bot with no successful poll for 5 minutes gets one open `telegram_down` alert with the last error (BOARDROOM-30), for example after its token is revoked. A bot that never polled counts from the first check, also across restarts. The watchdog that looks for missed collector runs checks every minute on its own thread, so a hung bot is noticed too. The alert goes to stderr, the alert webhook if one is set, and `GET /alerts`, never to Telegram. It is resolved at the first check after a successful poll, or when the bot is turned off.
