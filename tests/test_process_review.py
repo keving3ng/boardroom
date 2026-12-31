@@ -122,7 +122,7 @@ class FindingRulesTest(unittest.TestCase):
 
     def test_bad_findings_are_refused(self):
         for body in (None, {"findings": [{"id": "AF-x", "state": "open"}]},
-                     {"findings": [finding(FIRST, "gone", [], [])]},
+                     {"findings": [finding(FIRST, None, [], [])]},
                      {"findings": [finding(FIRST, "open", [report("DOC 1", "2026-12-22T00:00:00Z", "new")], [])]}):
             with self.subTest(body=body), self.assertRaises(store.InvalidInput):
                 pr.ingest_findings(self.db, body, "bullpen", NOW)
@@ -222,6 +222,28 @@ class FailedFetchTest(unittest.TestCase):
     def baseline(self, metric):
         return next(e for e in pr.baselines(self.db, {}, NOW)["series"] if e["metric"] == metric)
 
+    def test_a_pull_with_a_handled_finding_and_an_unknown_state_stores_the_rest_and_counts_one(self):
+        handled = finding(SECOND, "handled", [report("DOC-2", "2026-12-23T00:00:00Z", "handled")], [])
+        invented = finding("AF-00000000ff", "invented", [report("DOC-3", "2026-12-23T00:00:00Z", "new")], [])
+        result = self.run_with(lambda: {"findings": [handled, invented, OVERLAP]})
+        self.assertEqual(result["status"], "ok")
+        stored = dict(self.db.execute("SELECT id, state FROM audit_findings").fetchall())
+        self.assertEqual(stored, {OVERLAP["id"]: OVERLAP["state"], SECOND: "handled"})
+        self.assertEqual(self.db.execute("SELECT state FROM audit_finding_reports WHERE finding_id = ?",
+                                         (SECOND,)).fetchone()[0], "handled")
+        for metric in pr.FINDING_METRICS:
+            self.assertEqual(self.values(metric)["2026-12-24"]["detail"][pr.SKIPPED], 1)
+            self.assertEqual(self.baseline(metric)[pr.SKIPPED], 1)
+        self.assertEqual(pr.baselines(self.db, {}, NOW)["findings_by_state"]["handled"], 1)
+
+        self.assertEqual(self.run_with(lambda: {"findings": [handled]})["status"], "ok")
+        self.assertNotIn(pr.SKIPPED, self.baseline(pr.OPEN_FINDINGS))
+
+    def test_an_unknown_history_state_skips_only_that_entry(self):
+        history = [report("DOC-2", "2026-12-23T00:00:00Z", "new"), report("DOC-3", "2026-12-24T00:00:00Z", "invented")]
+        result = pr.ingest_findings(self.db, {"findings": [finding(SECOND, "open", history, [])]}, "bullpen", NOW)
+        self.assertEqual((result["findings"], result["new_reports"], result["skipped"]), (1, 1, 1))
+
     def assert_stored_and_marked(self, result, error_type):
         self.assertEqual(result["status"], "failed")
         self.assertIn(error_type, result["error"])
@@ -267,7 +289,7 @@ class ProcessRoutesTest(ServerCase):
         collectors.run_job(self.server.connection, threading.Lock(), job)
         status, body = self.get("/process/baselines")
         self.assertEqual(status, 200)
-        self.assertEqual(body["findings_by_state"], {"new": 0, "open": 1, "waiting": 0, "resolved": 1, "reopened": 0})
+        self.assertEqual(body["findings_by_state"], {"new": 0, "open": 1, "waiting": 0, "handled": 0, "resolved": 1, "reopened": 0})
         series = {entry["metric"]: entry for entry in body["series"]}
         self.assertEqual(set(series), set(pr.METRICS))
         self.assertTrue(series[pr.OPEN_FINDINGS]["target"].startswith("no target yet"))

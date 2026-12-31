@@ -31,12 +31,13 @@ FINDINGS_TRACKED_SINCE = "2026-12-22"
 BULLPEN_VIEW_LIMIT = 100
 MAX_FINDINGS = 1000
 NOT_REFRESHED = "not_refreshed"
+SKIPPED = "skipped_records"
 BULLPEN_URL_ENV = "BOARDROOM_BULLPEN_URL"
 BULLPEN_TOKEN_FILE_ENV = "BOARDROOM_BULLPEN_TOKEN_FILE"
 FINDINGS_PATH = "/api/audit-findings"
 FINDING_ID = re.compile(r"^AF-[0-9a-f]{10}$")
 SHORT_TEXT = re.compile(r"^[A-Za-z0-9_.:/#-]{1,128}$")
-STATES = ("new", "open", "waiting", "resolved", "reopened")
+STATES = ("new", "open", "waiting", "handled", "resolved", "reopened")
 RESOLVED = "resolved"
 REOPENED = "reopened"
 
@@ -68,7 +69,7 @@ RECURRENCE_RULE = (
     "overlapping_reports). Daily count by the UTC day of the report."
 )
 REOPEN_RULE = "Reports that reopened a resolved finding (evidence dated after its fix was verified), by UTC day."
-OPEN_RULE = "Findings not resolved at the end of the UTC day (new, open, waiting or reopened), replayed from reports."
+OPEN_RULE = "Findings not resolved at the end of the UTC day (new, open, waiting, handled or reopened), replayed from reports."
 RECURRENCE_PCT_RULE = (
     "Of the findings reported in the 30 days to this day, the share that recurred or reopened in those 30 days. "
     "Denominator: distinct findings with a report in the window."
@@ -180,13 +181,28 @@ def _count(value: Any, name: str) -> int | None:
     return value
 
 
-def _finding(raw: Any) -> dict[str, Any]:
+def _unknown_state(state: Any) -> bool:
+    """A state Bullpen names that Boardroom does not list. A missing or non-text state is malformed, not unknown."""
+    return isinstance(state, str) and state != "" and state not in STATES
+
+
+def _finding(raw: Any) -> tuple[dict[str, Any] | None, int]:
+    """The finding to store and how many of its records were skipped for an unknown state.
+
+    An unknown finding state skips the whole finding (None); an unknown history state skips only that entry.
+    """
     if not isinstance(raw, dict) or not isinstance(raw.get("id"), str) or not FINDING_ID.match(raw["id"]):
         raise InvalidInput("each finding needs an id like AF-0123456789")
+    if _unknown_state(raw.get("state")):
+        return None, 1
     if raw.get("state") not in STATES:
         raise InvalidInput(f"finding {raw['id']}: state must be one of {', '.join(STATES)}")
     reports = []
+    skipped = 0
     for entry in raw.get("history") or []:
+        if isinstance(entry, dict) and _unknown_state(entry.get("state")):
+            skipped += 1
+            continue
         if not isinstance(entry, dict) or entry.get("state") not in STATES:
             raise InvalidInput(f"finding {raw['id']}: each history entry needs a docId, observedAt and state")
         reports.append({"doc_id": _short(entry.get("docId"), "docId"), "state": entry["state"],
@@ -201,7 +217,7 @@ def _finding(raw: Any) -> dict[str, Any]:
         evidence.append({"doc_id": _short(entry.get("docId"), "docId"), "role": entry["role"],
                          "kind": _short(entry.get("kind"), "kind"), "ref": _short(entry.get("ref"), "ref"),
                          "at": _time(entry.get("at"), "at", False)})
-    return {"id": raw["id"], "category": _short(raw.get("category"), "category"), "state": raw["state"],
+    item = {"id": raw["id"], "category": _short(raw.get("category"), "category"), "state": raw["state"],
             "first_seen": _time(raw.get("firstSeen"), "firstSeen", False),
             "last_seen": _time(raw.get("lastSeen"), "lastSeen", False),
             "resolved_at": _time(raw.get("resolvedAt"), "resolvedAt", False),
@@ -209,16 +225,22 @@ def _finding(raw: Any) -> dict[str, Any]:
             "recurrences": _count(raw.get("recurrences"), f"finding {raw['id']}: recurrences"),
             "reopens": _count(raw.get("reopens"), f"finding {raw['id']}: reopens"),
             "history": reports, "evidence": evidence}
+    return item, skipped
 
 
 def ingest_findings(connection: sqlite3.Connection, body: Any, participant: str,
                     now: datetime | None = None) -> dict[str, Any]:
-    """Store Bullpen's GET /api/audit-findings view (or a batch of its findings). Titles are dropped."""
+    """Store Bullpen's GET /api/audit-findings view (or a batch of its findings). Titles are dropped.
+
+    Findings and history entries with an unknown state are left out and counted in "skipped"; the rest is stored.
+    """
     if not isinstance(body, dict) or not isinstance(body.get("findings"), list):
         raise InvalidInput('body must be {"findings": [...]}, as Bullpen\'s /api/audit-findings returns')
     if len(body["findings"]) > MAX_FINDINGS:
         raise InvalidInput(f"at most {MAX_FINDINGS} findings per post")
-    findings = [_finding(raw) for raw in body["findings"]]
+    parsed = [_finding(raw) for raw in body["findings"]]
+    findings = [item for item, _ in parsed if item is not None]
+    skipped = sum(count for _, count in parsed)
     stamp = _iso(now or datetime.now(timezone.utc))
     added = {"reports": 0, "evidence": 0}
     with connection:
@@ -245,7 +267,7 @@ def ingest_findings(connection: sqlite3.Connection, body: Any, participant: str,
         connection.execute("INSERT INTO audit_intakes (received_at, findings, recorded_by) VALUES (?, ?, ?)",
                            (stamp, len(findings), participant))
     return {"findings": len(findings), "new_reports": added["reports"], "new_evidence": added["evidence"],
-            "received_at": stamp}
+            "skipped": skipped, "received_at": stamp}
 
 
 def fetch_bullpen_findings(base_url: str, token_file: str | None) -> Any:
@@ -536,10 +558,11 @@ def collect(now: datetime, read: Any, human: str | None, feed: Any, synced: Any,
     refreshed, and PartialRun carries the rows and the failure so the run is recorded as failed.
     """
     failure = None
+    skipped = 0
     if pull is not None:
         try:
             view = pull()
-            read(lambda db: ingest_findings(db, view, "collector:" + JOB, now))
+            skipped = read(lambda db: ingest_findings(db, view, "collector:" + JOB, now))["skipped"]
         except Exception as error:
             failure = error
     days = okr_rules.window_days(now, WINDOW_DAYS)
@@ -552,6 +575,9 @@ def collect(now: datetime, read: Any, human: str | None, feed: Any, synced: Any,
     restarts = read(lambda db: [dict(row) for row in db.execute(
         "SELECT * FROM service_restarts WHERE started_at >= ?", (since,))])
     found = finding_rows(findings, days)
+    if skipped:
+        for row in found:
+            row["detail"][SKIPPED] = skipped
     if failure is not None:
         # The type only: an error's text can quote what was sent or received, and row details are widely readable.
         reason = f"Bullpen findings fetch failed ({type(failure).__name__})"
@@ -582,9 +608,10 @@ def baselines(connection: sqlite3.Connection, labels: dict[str, tuple[str, str, 
                  "baseline_median": round(statistics.median(known), 2) if known else None,
                  "latest": known[-1] if known else None,
                  "trend": [{"day": row["day"], "value": row["value"]} for row in rows]}
-        reason = json.loads(rows[-1]["detail"]).get(NOT_REFRESHED) if rows else None
-        if reason:
-            entry[NOT_REFRESHED] = reason
+        latest = json.loads(rows[-1]["detail"]) if rows else {}
+        for key in (NOT_REFRESHED, SKIPPED):
+            if latest.get(key):
+                entry[key] = latest[key]
         if metric in MISSING_INPUTS:
             entry["missing_input"] = MISSING_INPUTS[metric]
         if len(known) >= TARGET_AFTER_KNOWN_DAYS:

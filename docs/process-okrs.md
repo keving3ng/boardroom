@@ -25,6 +25,8 @@ No target is proposed on this page yet. Boardroom's collectors are not running l
 
 If that fetch fails, or the view cannot be read, the run still computes every series from what Boardroom has stored. The run is recorded as failed, with the error in `GET /collectors/status`, so the missed-run alert fires if it keeps failing. The five finding series carry `not_refreshed` in each day's detail and in `GET /process/baselines` until a run fetches again. The `/okr` page marks all of this job's cards "Not up to date", including the series that were restated.
 
+Finding and history states are `new`, `open`, `waiting`, `handled`, `resolved` and `reopened`. `handled` (a fix ticket is linked) is not resolved, so it counts as open. A state outside this list does not fail the batch: a finding in an unknown state is skipped whole (anything already stored for it stays as it was), and an unknown history entry is skipped alone. The POST response counts them in `skipped`. After the job's own fetch, the five finding series carry `skipped_records` in each day's detail and in `GET /process/baselines` when that count is above zero.
+
 The findings and their reports stay in Workbench and Bullpen. Boardroom drops titles on intake and keeps ids, states, dates, report ids and evidence ids. Report rows are keyed by (finding, report, state, time) and evidence rows by (finding, report, role, kind, ref). Re-posting therefore adds nothing.
 
 **Coverage.** A day is known from 22 Dec 2026, when BULLPEN-262 shipped, up to the last intake. Days before that are unknown, and so are days after the last intake. They are shown as gaps, not zeros. On the day of the last intake the detail says `partial_day`.
