@@ -5,14 +5,17 @@ applies the rules in boardroom.okr_rules and upserts one value per metric per UT
 metric_values. OKRs whose `metric` names a series get the same daily values in okr_values.
 Every run updates the job's heartbeat; a watchdog raises an alert when a job has gone more
 than two intervals without a successful run, and resolves it on the next success.
+An open alert is posted again on each check until one post succeeds.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import sys
 import threading
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -21,6 +24,8 @@ from typing import Any, Callable
 
 from boardroom import ci_runs, github, okr_rules, process_review
 from boardroom.store import InvalidInput
+
+log = logging.getLogger(__name__)
 
 INTERVAL_ENV = "BOARDROOM_COLLECT_INTERVAL"
 DEFAULT_INTERVAL = 3600.0
@@ -88,7 +93,8 @@ CREATE TABLE IF NOT EXISTS alerts (
     kind TEXT NOT NULL,
     message TEXT NOT NULL,
     raised_at TEXT NOT NULL,
-    resolved_at TEXT
+    resolved_at TEXT,
+    notified_at TEXT
 );
 CREATE TABLE IF NOT EXISTS service_restarts (
     service TEXT NOT NULL,
@@ -117,6 +123,9 @@ def iso(moment: datetime) -> str:
 
 def ensure_collector_schema(connection: sqlite3.Connection) -> None:
     connection.executescript(COLLECTOR_SCHEMA)
+    if "notified_at" not in {row[1] for row in connection.execute("PRAGMA table_info(alerts)")}:
+        # Nothing recorded whether older alerts were sent, so the open ones are posted once more.
+        connection.execute("ALTER TABLE alerts ADD COLUMN notified_at TEXT")
     connection.executescript(ci_runs.SCHEMA)
     connection.commit()
 
@@ -284,6 +293,18 @@ def reconcile_alerts(
             ).lastrowid
             raised.append({"id": alert_id, "job": job, "kind": kind, "message": message, "raised_at": iso(now)})
     return raised
+
+
+def unnotified_alerts(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Open alerts no post has succeeded for yet, oldest first."""
+    rows = connection.execute("SELECT id, job, kind, message, raised_at FROM alerts "
+                              "WHERE resolved_at IS NULL AND notified_at IS NULL ORDER BY id").fetchall()
+    return [dict(row) for row in rows]
+
+
+def mark_notified(connection: sqlite3.Connection, alert_id: int, now: datetime) -> None:
+    with connection:
+        connection.execute("UPDATE alerts SET notified_at = ? WHERE id = ?", (iso(now), alert_id))
 
 
 def due(connection: sqlite3.Connection, job: Job, now: datetime) -> bool:
@@ -510,21 +531,21 @@ def jobs_from_environment(environ: dict[str, str], workbench_on: bool) -> list[J
 
 
 def webhook_notifier(environ: dict[str, str]) -> Callable[[dict[str, Any]], None]:
-    """Alerts always go to stderr; when a webhook URL file is set they are also POSTed there."""
+    """Alerts always go to stderr; when a webhook URL file is set they are also POSTed there.
+
+    The notifier raises when that POST fails, so the alert is not marked notified.
+    """
     url_file = environ.get(ALERT_WEBHOOK_FILE_ENV)
 
     def notify(alert: dict[str, Any]) -> None:
         print(f"ALERT {alert['kind']}: {alert['message']}", file=sys.stderr)
         if not url_file:
             return
-        try:
-            url = Path(url_file).read_text(encoding="utf-8").strip()
-            body = json.dumps({"text": f"Boardroom alert: {alert['message']}", **alert}).encode()
-            request = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"},
-                                             method="POST")
-            urllib.request.urlopen(request, timeout=10).close()
-        except Exception as error:
-            print(f"alert webhook failed: {type(error).__name__}", file=sys.stderr)
+        url = Path(url_file).read_text(encoding="utf-8").strip()
+        body = json.dumps({"text": f"Boardroom alert: {alert['message']}", **alert}).encode()
+        request = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"},
+                                         method="POST")
+        urllib.request.urlopen(request, timeout=10).close()
 
     return notify
 
@@ -593,6 +614,25 @@ class CollectorScheduler:
                     raised.extend(check(self.connection, self.clock()))
             except Exception as error:
                 print(f"collector watch failed: {type(error).__name__}", file=sys.stderr)
-        for alert in raised:
-            self.notify(alert)
+        self._post_alerts()
         return raised
+
+    def _post_alerts(self) -> None:
+        """Post every open alert not yet notified. Only this thread posts, so none is sent twice at once."""
+        with self.lock:
+            pending = unnotified_alerts(self.connection)
+        for alert in pending:
+            if self._stop.is_set():
+                return
+            try:
+                self.notify(alert)
+            except Exception as error:
+                # Only the type and status: the message of a URL error can hold the webhook address.
+                reason = type(error).__name__
+                if isinstance(error, urllib.error.HTTPError):
+                    reason += f" {error.code}"
+                log.error("alert %s (%s for %s) was not posted, will retry: %s",
+                          alert["id"], alert["kind"], alert["job"], reason)
+                continue
+            with self.lock:
+                mark_notified(self.connection, alert["id"], self.clock())

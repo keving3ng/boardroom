@@ -73,11 +73,11 @@ class TelegramDownTest(TelegramServerCase, LoopAlertCase):
         self.assertEqual([alert["kind"] for alert in self.notified], ["telegram_down"])
         self.assertIn("HTTP 401", self.notified[0]["message"])
 
-        self.server.collector_scheduler.notify = self.fail
         with self.server.collector_scheduler.lock:
             collectors.register(self.server.connection, self.server.collector_scheduler.jobs, self.now)
         self.assertEqual(self.open_alerts(), ["telegram_down"])
         self.check()
+        self.assertEqual(len(self.notified), 1)
 
         self.api.fail = set()
         self.bot.run_once(0)
@@ -96,9 +96,10 @@ class TelegramDownTest(TelegramServerCase, LoopAlertCase):
             restarted = build_server(":memory:", 0, self.environ)
         self.addCleanup(restarted.socket.close)
         restarted.collector_scheduler.clock = lambda: self.now
-        restarted.collector_scheduler.notify = self.fail
+        restarted.collector_scheduler.notify = self.notified.append
         restarted.collector_scheduler.check()
         self.assertEqual((self.open_alerts(), self.all_alerts()), (["telegram_down"], ["telegram_down"]))
+        self.assertEqual(len(self.notified), 1)
 
     def test_an_error_from_before_the_last_poll_is_not_given_as_the_cause(self) -> None:
         self.bot.locked(telegram.set_state, "last_error", f"{asks.utc_now()} TelegramError: old trouble")

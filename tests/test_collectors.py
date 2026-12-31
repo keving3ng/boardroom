@@ -5,8 +5,11 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 from boardroom import collectors, okr_rules, store, sync, tokens
 from boardroom.collectors import Job
@@ -182,6 +185,82 @@ class SwitchedOffJobTest(unittest.TestCase):
         self.assertEqual(collectors.list_alerts(db, open_only=True), [])
         self.assertEqual([job["job"] for job in collectors.collector_status(db, clock.now)["jobs"]], ["kept", "removed"])
         self.assertEqual(sorted(alert["job"] for alert in collectors.list_alerts(db)), ["kept", "removed"])
+
+
+class AlertDeliveryTest(unittest.TestCase):
+    """BOARDROOM-33: an alert stays unsent, and is posted again, until the webhook takes it."""
+
+    def setUp(self):
+        self.db = open_db()
+        self.clock = Clock()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.url_file = Path(folder.name) / "webhook"
+        self.url_file.write_text("http://alerts.invalid/hook\n", encoding="utf-8")
+        self.posted = []
+        self.failures = 0
+        opened = mock.patch.object(urllib.request, "urlopen", self.urlopen)
+        opened.start()
+        self.addCleanup(opened.stop)
+
+    def urlopen(self, request, timeout):
+        if self.failures:
+            self.failures -= 1
+            raise urllib.error.URLError("unreachable")
+        self.posted.append(json.loads(request.data))
+        return mock.Mock()
+
+    def scheduler(self):
+        notify = collectors.webhook_notifier({collectors.ALERT_WEBHOOK_FILE_ENV: str(self.url_file)})
+        return collectors.CollectorScheduler(self.db, threading.Lock(), [fixed_job()], notify, clock=self.clock)
+
+    def notified_at(self):
+        return [alert["notified_at"] for alert in collectors.list_alerts(self.db)]
+
+    def test_a_failed_post_is_sent_on_the_next_check_and_then_no_more(self):
+        scheduler = self.scheduler()
+        self.clock.now = NOW + timedelta(hours=3)
+        self.failures = 1
+        with self.assertLogs("boardroom.collectors", "ERROR") as logs:
+            scheduler.check()
+        self.assertIn("URLError", logs.output[0])
+        self.assertNotIn("alerts.invalid", logs.output[0])
+        self.assertEqual((self.posted, self.notified_at()), ([], [None]))
+        self.clock.now += timedelta(minutes=1)
+        self.assertEqual(scheduler.check(), [])
+        self.assertEqual([(p["job"], p["kind"]) for p in self.posted], [("demo", "missed_run")])
+        self.assertEqual(self.notified_at(), ["2026-12-19T21:01:00+00:00"])
+        scheduler.check()
+        self.assertEqual(len(self.posted), 1)
+
+    def test_a_successful_first_post_is_not_sent_again_even_after_a_restart(self):
+        scheduler = self.scheduler()
+        self.clock.now = NOW + timedelta(hours=3)
+        scheduler.check()
+        scheduler.check()
+        self.scheduler().check()
+        self.assertEqual(len(self.posted), 1)
+        self.assertEqual(self.notified_at(), ["2026-12-19T21:00:00+00:00"])
+
+    def test_an_unsent_alert_is_posted_after_a_restart_and_a_resolved_one_is_not(self):
+        scheduler = self.scheduler()
+        self.clock.now = NOW + timedelta(hours=3)
+        self.failures = 1
+        with self.assertLogs("boardroom.collectors", "ERROR"):
+            scheduler.check()
+        self.scheduler().check()
+        self.assertEqual(len(self.posted), 1)
+        self.db.execute("UPDATE alerts SET notified_at = NULL, resolved_at = 'x'")
+        self.db.execute("UPDATE collector_jobs SET last_success_at = ?", (collectors.iso(self.clock.now),))
+        self.scheduler().check()
+        self.assertEqual(len(self.posted), 1)
+
+    def test_an_alerts_table_from_before_gains_the_column(self):
+        self.db.execute("ALTER TABLE alerts DROP COLUMN notified_at")
+        self.db.execute("INSERT INTO alerts (job, kind, message, raised_at) VALUES ('demo', 'missed_run', 'm', 'r')")
+        collectors.ensure_collector_schema(self.db)
+        collectors.ensure_collector_schema(self.db)
+        self.assertEqual(self.notified_at(), [None])
 
 
 class FakeGitHub:

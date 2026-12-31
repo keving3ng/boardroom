@@ -429,7 +429,6 @@ class Bot:
         poll_timeout: int = DEFAULT_POLL_TIMEOUT,
         report: Callable[[str], None] | None = None,
         source: AskSource | None = None,
-        notify: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.connection = connection
         self.source = source
@@ -440,7 +439,6 @@ class Bot:
         self.approver_name = approver_name
         self.poll_timeout = poll_timeout
         self.report = report or (lambda line: print(line, file=sys.stderr))
-        self.notify = notify or (lambda alert: self.report(f"ALERT {alert['kind']}: {alert['message']}"))
         self.clock: Callable[[], float] = time.time
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="telegram-bot", daemon=True)
@@ -489,8 +487,7 @@ class Bot:
             for ask in self.locked(asks.post_kept_refused)
         }
         now = datetime.fromtimestamp(self.clock(), timezone.utc)
-        for alert in self.locked(collectors.reconcile_alerts, ASK_POST_KEPT_REFUSED, wanted, now):
-            self.notify(alert)
+        self.locked(collectors.reconcile_alerts, ASK_POST_KEPT_REFUSED, wanted, now)  # the watchdog posts it
 
     def post_backlog_summary(self) -> int:
         """First start: every ask already waiting goes into one message. A failed send is retried next round."""
@@ -743,7 +740,6 @@ def bot_from_environment(
     connection: sqlite3.Connection,
     lock: threading.Lock,
     source: AskSource | None = None,
-    notify: Callable[[dict[str, Any]], None] | None = None,
 ) -> Bot | None:
     token_file = environ.get(TOKEN_FILE_ENV)
     if token_file:
@@ -771,5 +767,4 @@ def bot_from_environment(
         environ.get(APPROVER_NAME_ENV, "").strip() or DEFAULT_APPROVER_NAME,
         int(environ.get(POLL_TIMEOUT_ENV, DEFAULT_POLL_TIMEOUT)),
         source=source,
-        notify=notify,
     )

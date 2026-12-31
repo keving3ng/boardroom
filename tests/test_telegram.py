@@ -1002,9 +1002,14 @@ class RefusedPostTest(TelegramServerCase):
     def setUp(self) -> None:
         super().setUp()
         self.alerts: list[dict[str, Any]] = []
-        self.bot.notify = self.alerts.append
+        self.server.collector_scheduler.notify = self.alerts.append
         self.bot.report = lambda line: None
         self.bot.post_pending()
+
+    def post_round(self) -> None:
+        """One bot round, then the watchdog that posts the alerts."""
+        self.bot.post_pending()
+        self.server.collector_scheduler.check()
 
     def open_alerts(self) -> list[dict[str, Any]]:
         return self.get("/alerts?open=1")[1]["alerts"]
@@ -1013,7 +1018,7 @@ class RefusedPostTest(TelegramServerCase):
         self.api.fail.add("sendMessage")
         ask = self.ask()
         for _ in range(asks.MAX_POST_REFUSALS + 3):
-            self.bot.post_pending()
+            self.post_round()
 
         self.assertEqual(len(self.api.called("sendMessage")), asks.MAX_POST_REFUSALS)
         self.assertEqual([(alert["job"], alert["kind"]) for alert in self.alerts],
@@ -1025,13 +1030,13 @@ class RefusedPostTest(TelegramServerCase):
 
         collectors.register(self.server.connection, self.server.collector_scheduler.jobs,
                             self.server.collector_scheduler.clock())
-        self.bot.post_pending()
+        self.post_round()
         self.assertEqual((len(self.alerts), len(self.open_alerts())), (1, 1))
 
         owner = tokens.mint(self.server.connection, "kevin", [tokens.APPROVE])["token"]
         body = json.dumps({"resolution": "approved"}).encode()
         self.assertEqual(self.request(f"/asks/{ask['id']}/resolve", body, token=owner)[0], 200)
-        self.bot.post_pending()
+        self.post_round()
         self.assertEqual((len(self.alerts), self.open_alerts()), (1, []))
 
     def test_a_refused_linked_ask_is_tried_hourly_and_posted_once_telegram_accepts_it(self) -> None:
@@ -1040,16 +1045,16 @@ class RefusedPostTest(TelegramServerCase):
         self.api.fail.add("sendMessage")
         ask = self.linked_ask("ASK-9")
         for _ in range(asks.MAX_POST_REFUSALS + 3):
-            self.bot.post_pending()
+            self.post_round()
         now += asks.REFUSED_POST_RETRY_SECONDS
-        self.bot.post_pending()
-        self.bot.post_pending()
+        self.post_round()
+        self.post_round()
         self.assertEqual(len(self.api.called("sendMessage")), asks.MAX_POST_REFUSALS + 1)
         self.assertEqual((len(self.alerts), len(self.open_alerts())), (1, 1))
 
         self.api.fail.clear()
         now += asks.REFUSED_POST_RETRY_SECONDS
-        self.bot.post_pending()
+        self.post_round()
         self.assertIn("Spend $40", self.api.called("sendMessage")[-1]["text"])
         self.assertEqual((len(self.alerts), self.open_alerts()), (1, []))
         self.api.press(ask["id"], "approve", KEVIN, message_id=self.posted_message(ask["id"]))
@@ -1061,11 +1066,11 @@ class RefusedPostTest(TelegramServerCase):
         self.api.fail_status = 502
         ask = self.ask()
         for _ in range(asks.MAX_POST_REFUSALS + 2):
-            self.bot.post_pending()
+            self.post_round()
         self.assertEqual(len(self.api.called("sendMessage")), asks.MAX_POST_REFUSALS + 2)
         self.assertEqual((self.alerts, self.open_alerts()), ([], []))
         self.api.fail.clear()
-        self.bot.post_pending()
+        self.post_round()
         self.assertIsNotNone(self.get(f"/asks/{ask['id']}")[1]["posted_at"])
 
 

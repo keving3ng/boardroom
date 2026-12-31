@@ -326,7 +326,7 @@ def build_server(database: str, port: int, environ: dict[str, str] | None = None
         scheduler = sync.SyncScheduler(connection, client, interval, lock, report_sync_error)
     jobs = collectors.jobs_from_environment(environ, workbench_on=client is not None)
     notify = collectors.webhook_notifier(environ)
-    bot = telegram.bot_from_environment(environ, connection, lock, client, notify)
+    bot = telegram.bot_from_environment(environ, connection, lock, client)
     collector_scheduler = collectors.CollectorScheduler(
         connection, lock, jobs, notify,
         other_checks=(answer_alerts.check_answers, *loop_alerts.checks(bot is not None, interval)))
